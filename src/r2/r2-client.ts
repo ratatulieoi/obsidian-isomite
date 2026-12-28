@@ -211,6 +211,9 @@ export class R2Client {
 
 		const transportHeaders: Record<string, string> = { ...headers, authorization };
 		delete transportHeaders.host;
+		// Compression can turn a strong object ETag into a weak one. Keep this
+		// transport preference out of the signature and allow compressed listings.
+		if (request.method === "GET" && request.key) transportHeaders["accept-encoding"] = "identity";
 		const send = () => this.transport(url, {
 			method: request.method,
 			headers: transportHeaders,
