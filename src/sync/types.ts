@@ -20,6 +20,9 @@ export interface SyncBaseline {
 	revisionId: string;
 	generation: number;
 	files: BaselineFileState[];
+	/** Absent on legacy checkpoints whose mtimes have not been verified. */
+	ignorePatterns?: string[];
+	completedAt?: string;
 }
 
 export interface RemoteRevisionFile {
@@ -52,6 +55,9 @@ export interface RemoteRevision {
 }
 
 export interface RemoteHeadHistoryEntry {
+	deviceName?: string;
+	deviceId?: string;
+	changes?: RevisionChangeSummary;
 	revisionId: string;
 	generation: number;
 	createdAt: string;
@@ -87,8 +93,7 @@ export type PlanReason =
 	| "sameNewPath"
 	| "deleteVsEdit"
 	| "alreadyEqual"
-	| "bothDeleted"
-	| "adoptRemote";
+	| "bothDeleted";
 
 export interface SyncPlanEntry {
 	path: string;
@@ -100,6 +105,9 @@ export interface SyncPlanEntry {
 	/** Runtime-only merged bytes produced during planning and shown in review. */
 	resolvedContent?: Uint8Array;
 	conflictCopyPath?: string;
+	/** Only set when we know which revision introduced this remote change. */
+	remoteDevice?: string;
+	scopeChange?: "included" | "excluded";
 	/** The review must ask whether deletion or the edited content wins. */
 	decision?: {
 		deletedOn: "local" | "remote";
@@ -107,7 +115,7 @@ export interface SyncPlanEntry {
 	};
 }
 
-export type SyncPlanMode = "normal" | "initialUpload" | "initialDownload" | "adoptRemote" | "adoptLocal";
+export type SyncPlanMode = "normal" | "initialUpload" | "initialDownload";
 
 export interface SyncPlan {
 	mode: SyncPlanMode;
@@ -115,6 +123,16 @@ export interface SyncPlan {
 	remoteRevisionId: string | null;
 	entries: SyncPlanEntry[];
 	ignoreRulesChanged?: boolean;
+	retryingSetup?: boolean;
+	legacyRecovery?: boolean;
+	skippedPaths?: string[];
+	ruleChanges?: {
+		added: string[];
+		removed: string[];
+		includedPaths: string[];
+		excludedPaths: string[];
+		concurrent: boolean;
+	};
 	/** This device's saved checkpoint disagreed with R2, so both sides were compared from scratch. */
 	rebuildingSyncState?: boolean;
 }
@@ -134,7 +152,14 @@ export interface SyncJournal {
 	targetVaultId: string;
 	targetRevisionId: string;
 	targetGeneration: number;
-	targetFiles: RemoteRevisionFile[];
+	/** In-scope files only. Only verified local observations have mtimes. */
+	targetFiles: BaselineFileState[];
+	ignorePatterns?: string[];
+	/** Preserve the actual reviewed draft as well as its merge with another device's edits. */
+	approvedDraft?: string[];
+	/** Absent on v1 journals. */
+	commit?: { kind: "publish" | "pull"; previousRevisionId: string | null };
+	completed?: number;
 	operations: JournalOperation[];
 	createdAt: string;
 }

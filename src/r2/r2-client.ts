@@ -1,4 +1,6 @@
+import { NetworkError, SetupError } from "../util/failures";
 import { asBufferSource } from "../util/bytes";
+import { isR2BucketName, parseR2Endpoint } from "./endpoint";
 
 export interface R2Credentials {
 	endpoint: string;
@@ -24,6 +26,7 @@ export type R2Transport = (
 ) => Promise<R2TransportResponse>;
 
 export interface R2ConnectionResult {
+	/** The connection probe is capped at one object, not a bucket total. */
 	objectCount: number;
 }
 
@@ -45,27 +48,43 @@ export interface R2ListResult {
 	nextContinuationToken?: string;
 }
 
-export interface R2PutOptions {
-	contentType?: string;
-	cacheControl?: string;
-	ifMatch?: string;
-	ifNoneMatch?: "*";
-}
+export type R2PutOptions = { contentType?: string; cacheControl?: string } & (
+	{ ifNoneMatch: "*"; ifMatch?: never } | { ifMatch: string; ifNoneMatch?: never }
+);
 
 export interface R2PutResult {
 	etag: string;
 }
 
-export class R2NotFoundError extends Error {
+export class R2MissingEtagError extends Error {
+	readonly writeMayHaveSucceeded: boolean;
+
+	constructor(readonly operation: "GET" | "PUT" | "IF-MATCH", readonly key: string) {
+		super(operation === "IF-MATCH"
+			? `A conditional request for ${key} requires a valid ETag.`
+			: `${operation} ${key} returned no usable ETag.${operation === "PUT" ? " R2 may have saved the object." : ""}`);
+		this.name = "R2MissingEtagError";
+		this.writeMayHaveSucceeded = operation === "PUT";
+	}
+}
+
+export class R2HttpError extends Error {
+	constructor(readonly operation: string, readonly status: number, message: string, readonly code = "") {
+		super(message);
+		this.name = "R2HttpError";
+	}
+}
+
+export class R2NotFoundError extends R2HttpError {
 	constructor(key: string) {
-		super(`R2 object not found: ${key}`);
+		super(`GET ${key}`, 404, `R2 object not found: ${key}`);
 		this.name = "R2NotFoundError";
 	}
 }
 
-export class R2PreconditionFailedError extends Error {
-	constructor() {
-		super("R2 object changed before the conditional request completed.");
+export class R2PreconditionFailedError extends R2HttpError {
+	constructor(operation = "Conditional request") {
+		super(operation, 412, "R2 object changed before the conditional request completed.");
 		this.name = "R2PreconditionFailedError";
 	}
 }
@@ -76,10 +95,11 @@ export class R2PreconditionFailedError extends Error {
  * implementation works in Obsidian on desktop and mobile.
  */
 export class R2Client {
-	constructor(
-		private readonly credentials: R2Credentials,
-		private readonly transport: R2Transport
-	) {}
+	private readonly credentials: R2Credentials;
+
+	constructor(credentials: R2Credentials, private readonly transport: R2Transport) {
+		this.credentials = { ...credentials };
+	}
 
 	async testConnection(): Promise<R2ConnectionResult> {
 		const response = await this.signedRequest({
@@ -88,7 +108,7 @@ export class R2Client {
 			query: { "list-type": "2", "max-keys": "1" },
 		});
 		assertSuccess("LIST", response);
-		return { objectCount: countListedObjects(response.text) };
+		return { objectCount: hasListedObjects(response.text) ? 1 : 0 };
 	}
 
 	async listObjects(prefix = "", continuationToken?: string): Promise<R2ListResult> {
@@ -100,41 +120,40 @@ export class R2Client {
 	}
 
 	async getObject(key: string): Promise<R2GetResult> {
-		// The current-head object is overwritten in place. Explicit no-cache
-		// request headers prevent Obsidian, a platform HTTP cache, or an
-		// intermediary from returning an older successful GET after a commit.
-		const response = await this.signedRequest({
-			method: "GET",
-			key,
-			headers: { "cache-control": "no-cache, no-store", pragma: "no-cache" },
-		});
-		if (response.status === 404) throw new R2NotFoundError(key);
+		const response = await this.signedRequest({ method: "GET", key });
+		if (response.status === 404) {
+			const code = extractXml(response.text, "Code");
+			if (!code || code === "NoSuchKey") throw new R2NotFoundError(key);
+		}
 		assertSuccess(`GET ${key}`, response);
 		return {
 			body: response.body,
-			etag: normalizeEtag(getHeader(response.headers, "etag")),
+			etag: requireEtag(getHeader(response.headers, "etag"), "GET", key),
 		};
 	}
 
-	async putObject(key: string, body: Uint8Array, options: R2PutOptions = {}): Promise<R2PutResult> {
+	async putObject(key: string, body: Uint8Array, options: R2PutOptions, beforeSend?: () => Promise<void>): Promise<R2PutResult> {
+		if (!options || ("ifMatch" in options) === ("ifNoneMatch" in options)) throw new Error("Invalid R2 write conditions.");
 		const headers: Record<string, string> = {};
 		if (options.contentType) headers["content-type"] = options.contentType;
 		if (options.cacheControl) headers["cache-control"] = options.cacheControl;
-		if (options.ifMatch) headers["if-match"] = options.ifMatch;
-		if (options.ifNoneMatch) headers["if-none-match"] = options.ifNoneMatch;
+		if ("ifMatch" in options) headers["if-match"] = requireEtag(options.ifMatch, "IF-MATCH", key);
+		if ("ifNoneMatch" in options) {
+			if (options.ifNoneMatch !== "*") throw new Error("Invalid R2 write conditions.");
+			headers["if-none-match"] = options.ifNoneMatch;
+		}
 
-		const response = await this.signedRequest({ method: "PUT", key, headers, body });
-		if (response.status === 412) throw new R2PreconditionFailedError();
+		const response = await this.signedRequest({ method: "PUT", key, headers, body, beforeSend });
+		if (response.status === 412) throw new R2PreconditionFailedError(`PUT ${key}`);
 		assertSuccess(`PUT ${key}`, response);
-		return { etag: normalizeEtag(getHeader(response.headers, "etag")) };
+		return { etag: requireEtag(getHeader(response.headers, "etag"), "PUT", key) };
 	}
 
-	async deleteObject(key: string, ifMatch?: string): Promise<void> {
-		const headers: Record<string, string> = {};
-		if (ifMatch) headers["if-match"] = ifMatch;
+	async deleteObject(key: string, ifMatch: string): Promise<void> {
+		const headers = { "if-match": requireEtag(ifMatch, "IF-MATCH", key) };
 		const response = await this.signedRequest({ method: "DELETE", key, headers });
 		if (response.status === 404) return;
-		if (response.status === 412) throw new R2PreconditionFailedError();
+		if (response.status === 412) throw new R2PreconditionFailedError(`DELETE ${key}`);
 		assertSuccess(`DELETE ${key}`, response);
 	}
 
@@ -144,6 +163,7 @@ export class R2Client {
 		query?: Record<string, string>;
 		headers?: Record<string, string>;
 		body?: Uint8Array;
+		beforeSend?: () => Promise<void>;
 	}): Promise<R2TransportResponse> {
 		const credentials = validateCredentials(this.credentials);
 		const endpoint = new URL(credentials.endpoint);
@@ -157,6 +177,8 @@ export class R2Client {
 			host: endpoint.host,
 			"x-amz-content-sha256": bodyHash,
 			"x-amz-date": amzDate,
+			// Do not use a cached head, metadata object or empty-bucket probe.
+			...(request.method === "GET" ? { "cache-control": "no-cache, no-store", pragma: "no-cache" } : {}),
 			...(request.headers ?? {}),
 		});
 		const signedHeaderNames = Object.keys(headers).sort();
@@ -189,32 +211,49 @@ export class R2Client {
 
 		const transportHeaders: Record<string, string> = { ...headers, authorization };
 		delete transportHeaders.host;
-		return this.transport(url, {
+		const send = () => this.transport(url, {
 			method: request.method,
 			headers: transportHeaders,
 			body: request.body,
 		});
+		// Run local validation after asynchronous signing. A rejection here is
+		// not a transport failure and the conditional request has not been sent.
+		await request.beforeSend?.();
+		// A lost write response needs reconciliation, not a second write.
+		try {
+			return await (request.method === "GET" ? retryRead(send) : send());
+		} catch (error) {
+			if (error instanceof R2HttpError || (error instanceof Error && error.name === "AbortError")) throw error;
+			throw new NetworkError("Network error");
+		}
 	}
 }
 
+async function retryRead(send: () => Promise<R2TransportResponse>): Promise<R2TransportResponse> {
+	const schedule = typeof window === "undefined" ? setTimeout : window.setTimeout.bind(window);
+	for (const delay of [200, 500]) {
+		try {
+			const response = await send();
+			if (![408, 429, 500, 502, 503, 504].includes(response.status)) return response;
+		} catch (error) {
+			// Only transport failures reach this catch. Validation, signing and
+			// response parsing happen outside the retry loop.
+			if (error instanceof R2HttpError || (error instanceof Error && error.name === "AbortError")) throw error;
+		}
+		await new Promise<void>((resolve) => schedule(resolve, delay));
+	}
+	return send();
+}
+
 function validateCredentials(credentials: R2Credentials): R2Credentials {
-	if (!credentials.endpoint) throw new Error("Enter the R2 S3 API endpoint.");
-	if (!credentials.bucket) throw new Error("Enter the R2 bucket name.");
-	if (!credentials.accessKeyId) throw new Error("Enter the R2 Access Key ID.");
-	if (!credentials.secretAccessKey) throw new Error("Enter the R2 Secret Access Key.");
+	if (!credentials.endpoint) throw new SetupError("Enter the R2 S3 API endpoint.");
+	if (!isR2BucketName(credentials.bucket)) throw new SetupError("Enter the R2 bucket name.");
+	if (!credentials.accessKeyId || /\s/.test(credentials.accessKeyId)) throw new SetupError("Enter the R2 Access Key ID.");
+	if (!credentials.secretAccessKey || /\s/.test(credentials.secretAccessKey)) throw new SetupError("Enter the R2 Secret Access Key.");
 
-	let endpoint: URL;
-	try {
-		endpoint = new URL(credentials.endpoint);
-	} catch {
-		throw new Error("The R2 endpoint is not a valid URL.");
-	}
-	if (endpoint.protocol !== "https:") throw new Error("The R2 endpoint must use HTTPS.");
-	if (endpoint.pathname !== "/" || endpoint.search || endpoint.hash) {
-		throw new Error("The R2 endpoint must not include a path, query, or fragment.");
-	}
-
-	return { ...credentials, endpoint: endpoint.origin };
+	const parsed = parseR2Endpoint(credentials.endpoint);
+	if (!parsed || parsed.bucket) throw new SetupError("The R2 endpoint must be a Cloudflare HTTPS S3 API endpoint without a bucket path.");
+	return { ...credentials, endpoint: parsed.endpoint };
 }
 
 function createAmzDate(date: Date): { amzDate: string; dateStamp: string } {
@@ -285,17 +324,22 @@ function hex(buffer: ArrayBuffer): string {
 		.join("");
 }
 
-function countListedObjects(xml: string): number {
-	const keyCount = Number(extractXml(xml, "KeyCount"));
-	return Number.isFinite(keyCount) && keyCount >= 0 ? keyCount : (xml.match(/<Contents>/g)?.length ?? 0);
+function hasListedObjects(xml: string): boolean {
+	const count = extractXml(xml, "KeyCount").trim();
+	if (!/<ListBucketResult\b[^>]*>[\s\S]*<\/ListBucketResult>\s*$/.test(xml) || (count && !/^\d+$/.test(count))) {
+		throw new Error("R2 returned an invalid bucket listing.");
+	}
+	return Number(count) > 0 || /<Contents\b/.test(xml) || extractXml(xml, "IsTruncated").trim().toLowerCase() === "true";
 }
 
 function parseListObjects(xml: string): R2ListResult {
+	hasListedObjects(xml); // Validate the ListBucketResult envelope before trusting its contents.
 	const objects = [...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)].map((match) => {
 		const content = match[1];
 		const key = decodeXml(extractXml(content, "Key"));
-		const size = Number(extractXml(content, "Size"));
-		if (!key || !Number.isSafeInteger(size) || size < 0) throw new Error("R2 returned invalid object metadata.");
+		const rawSize = extractXml(content, "Size").trim();
+		const size = Number(rawSize);
+		if (!key || !/^\d+$/.test(rawSize) || !Number.isSafeInteger(size)) throw new Error("R2 returned invalid object metadata.");
 		return {
 			key,
 			etag: normalizeEtag(decodeXml(extractXml(content, "ETag"))),
@@ -303,6 +347,8 @@ function parseListObjects(xml: string): R2ListResult {
 			lastModified: decodeXml(extractXml(content, "LastModified")),
 		};
 	});
+	const count = extractXml(xml, "KeyCount").trim();
+	if (count && Number(count) !== objects.length) throw new Error("R2 returned an incomplete listing.");
 	const isTruncated = extractXml(xml, "IsTruncated").trim().toLowerCase() === "true";
 	const nextContinuationToken = decodeXml(extractXml(xml, "NextContinuationToken")) || undefined;
 	if (isTruncated && !nextContinuationToken) throw new Error("R2 truncated an object listing without a continuation token.");
@@ -311,14 +357,11 @@ function parseListObjects(xml: string): R2ListResult {
 
 function assertSuccess(operation: string, response: R2TransportResponse): void {
 	if (response.status >= 200 && response.status < 300) return;
-	throw new Error(formatR2Error(operation, response.status, response.text));
-}
-
-function formatR2Error(operation: string, status: number, body: string): string {
+	const { status, text: body } = response;
 	const code = decodeXml(extractXml(body, "Code"));
 	const message = decodeXml(extractXml(body, "Message"));
 	const details = [code, message].filter(Boolean).join(": ");
-	return `${operation} failed with HTTP ${status}${details ? ` (${details})` : ""}`;
+	throw new R2HttpError(operation, status, `${operation} failed with HTTP ${status}${details ? ` (${details})` : ""}`, code);
 }
 
 function extractXml(xml: string, element: string): string {
@@ -341,5 +384,15 @@ function getHeader(headers: Record<string, string>, requestedName: string): stri
 }
 
 function normalizeEtag(value: string): string {
-	return value.replace(/&quot;/g, "").replace(/"/g, "");
+	return value.trim().replace(/&quot;/g, '"').replace(/^"(.*)"$/, "$1");
+}
+
+function requireEtag(value: string | undefined, operation: R2MissingEtagError["operation"], key: string): string {
+	const etag = normalizeEtag(value ?? "");
+	// R2 supplies one strong, opaque token. Never accept a wildcard or a
+	// list that could let another object's version satisfy If-Match.
+	if (!/^[!-~]+$/.test(etag) || etag === "*" || etag.startsWith("W/") || /[",]/.test(etag)) {
+		throw new R2MissingEtagError(operation, key);
+	}
+	return etag;
 }

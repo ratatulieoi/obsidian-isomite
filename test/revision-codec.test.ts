@@ -46,6 +46,20 @@ describe("encrypted remote revision format", () => {
 		expect(decoded.ignorePatterns).toEqual(["cache/**", "tmp/**"]);
 	});
 
+	it("preserves nonportable names without rewriting or aliasing existing paths", async () => {
+		const keys = await deriveKeys("passphrase", generateSaltBase64());
+		const legacy = revision();
+		legacy.files = ["Daily/12:00.md", "Daily/12_00.md", "Project/AUX.md", "Project/Note.md"]
+			.map((path) => ({ path, contentHash: HASH, size: 10 }));
+		const decoded = await decodeRemoteRevision(keys, await encodeRemoteRevision(keys, legacy));
+		expect(decoded.files).toEqual(legacy.files);
+
+		legacy.files[1].path = "Daily/12:00.md";
+		await expect(encodeRemoteRevision(keys, legacy)).rejects.toThrow(/duplicate/i);
+		legacy.files[1].path = "Daily/../12:00.md";
+		await expect(encodeRemoteRevision(keys, legacy)).rejects.toThrow(/unsafe/i);
+	});
+
 	it("rejects a revision encrypted with another bucket key", async () => {
 		const first = await deriveKeys("first", generateSaltBase64());
 		const second = await deriveKeys("second", generateSaltBase64());

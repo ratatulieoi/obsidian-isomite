@@ -16,9 +16,33 @@ describe("parseR2Endpoint", () => {
 		});
 	});
 
-	it("rejects invalid, insecure, and multi-segment endpoints", () => {
-		expect(parseR2Endpoint("not a URL")).toBeNull();
-		expect(parseR2Endpoint("http://abc.r2.cloudflarestorage.com")).toBeNull();
-		expect(parseR2Endpoint("https://abc.r2.cloudflarestorage.com/a/b")).toBeNull();
+	it.each(["eu", "fedramp"])("accepts the %s jurisdiction and normalizes pasted input", (jurisdiction) => {
+		const host = `abc.${jurisdiction}.r2.cloudflarestorage.com`;
+		expect(parseR2Endpoint(`  HTTPS://${host.toUpperCase()}/my%2Dvault  `)).toEqual({
+			endpoint: `https://${host}`,
+			bucket: "my-vault",
+		});
+	});
+
+	it.each([
+		"not a URL",
+		"http://abc.r2.cloudflarestorage.com",
+		"https://example.com",
+		"https://abc.r2.cloudflarestorage.com.example.com",
+		"https://abc.other.r2.cloudflarestorage.com",
+		"https://abc.r2.cloudflarestorage.com:1234",
+		"https://user:pass@abc.r2.cloudflarestorage.com",
+		"https://abc.r2.cloudflarestorage.com?token=secret",
+		"https://abc.r2.cloudflarestorage.com/vault#fragment",
+		"https://abc.r2.cloudflarestorage.com/first/../second",
+		"https://abc.r2.cloudflarestorage.com/first%2Fsecond",
+		"https://abc.r2.cloudflarestorage.com/first/second",
+		"https://abc.r2.cloudflarestorage.com/%zz",
+		"https://abc.r2.cloudflarestorage.com/Bucket",
+		"https://abc.r2.cloudflarestorage.com/-bucket",
+		"https://abc.r2.cloudflarestorage.com/ab",
+		`https://abc.r2.cloudflarestorage.com/${"a".repeat(64)}`,
+	])("rejects %s without throwing", (value) => {
+		expect(parseR2Endpoint(value)).toBeNull();
 	});
 });

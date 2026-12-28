@@ -49,6 +49,8 @@ describe("sync journal progress", () => {
 		expect(new TextDecoder().decode(vault.files.get("Note.md"))).toBe("note");
 		expect(baseline.revisionId).toBe("revision-12345678");
 		expect(progress).toEqual([99]);
-		expect(saves.at(-1)).toBeUndefined();
+		// Only the transaction can retire the journal, together with the new baseline.
+		expect(saves.at(-1)?.completed).toBe(1);
+		expect(journal.operations).toHaveLength(1);
 	});
 });

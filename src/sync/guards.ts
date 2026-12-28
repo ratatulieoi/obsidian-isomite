@@ -1,3 +1,4 @@
+import { SetupError } from "../util/failures";
 import { RemoteHead, SyncBaseline } from "./types";
 
 export class PairingRequiredError extends Error {
@@ -30,16 +31,18 @@ export function assertRemoteIdentity(localVaultId: string | undefined, remoteHea
 export function assertRemoteDidNotRollback(baseline: SyncBaseline | undefined, remoteHead: RemoteHead | undefined): void {
 	if (!baseline) return;
 	if (!remoteHead) throw new RemoteRollbackError();
+	if (remoteHead.vaultId !== baseline.vaultId) throw new VaultIdentityMismatchError();
+	const ancestor = remoteHead.history.find((item) => item.generation === baseline.generation);
+	if (ancestor && ancestor.revisionId !== baseline.revisionId) throw new RemoteRollbackError();
 	if (remoteHead.generation < baseline.generation) throw new RemoteRollbackError();
 	if (remoteHead.generation === baseline.generation && remoteHead.revisionId !== baseline.revisionId) {
 		throw new RemoteRollbackError();
 	}
 }
 
-export function assertNoUnexpectedBucketObjects(keys: string[]): void {
-	const allowedBeforeFirstSync = new Set(["_isomite/encryption-v1.json"]);
-	const unexpected = keys.filter((key) => !allowedBeforeFirstSync.has(key));
-	if (unexpected.length > 0) {
-		throw new Error("The bucket contains data not created by this Isomite vault. Use a dedicated empty bucket.");
+export function assertNoUnexpectedBucketObjects(keys: string[], allowStaged = false): void {
+	const staged = /^_isomite\/(?:blobs|revisions)\/[0-9a-f]{64}$/;
+	if (keys.some((key) => key !== "_isomite/encryption-v1.json" && !(allowStaged && staged.test(key)))) {
+		throw new SetupError("The bucket contains other objects but no current revision. Restore its history or use a dedicated empty bucket.");
 	}
 }

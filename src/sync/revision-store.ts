@@ -1,5 +1,5 @@
 import { decryptSyncBlob, DerivedKeys, encryptSyncBlob, keyedContentHash } from "../crypto/crypto";
-import { R2Client, R2NotFoundError, R2PreconditionFailedError } from "../r2/r2-client";
+import { R2Client, R2ListedObject, R2MissingEtagError, R2NotFoundError, R2PreconditionFailedError } from "../r2/r2-client";
 import {
 	decodeRemoteHead,
 	decodeRemoteRevision,
@@ -9,6 +9,7 @@ import {
 	remoteHeadObjectKey,
 	remoteRevisionObjectKey,
 } from "./revision-codec";
+import { InvalidRemoteDataError } from "../util/failures";
 import { RemoteHead, RemoteRevision } from "./types";
 import { retainedRevisionIds } from "./retention";
 
@@ -26,6 +27,8 @@ export class RemoteHeadChangedError extends Error {
 
 /** R2 persistence for immutable blobs/revisions and one conditional head. */
 export class RevisionStore {
+	private cached?: RemoteRevision;
+
 	constructor(
 		private readonly client: R2Client,
 		private readonly keys: DerivedKeys
@@ -34,6 +37,7 @@ export class RevisionStore {
 	async readHead(): Promise<StoredHead | undefined> {
 		try {
 			const result = await this.client.getObject(remoteHeadObjectKey());
+			if (!result.etag?.trim()) throw new R2MissingEtagError("GET", remoteHeadObjectKey());
 			return { head: await decodeRemoteHead(this.keys, result.body), etag: result.etag };
 		} catch (error) {
 			if (error instanceof R2NotFoundError) return undefined;
@@ -44,7 +48,8 @@ export class RevisionStore {
 	/** Read-only revalidation for download/local-only applies. */
 	async revalidateHead(expectedHead: StoredHead): Promise<StoredHead> {
 		const current = await this.readHead();
-		if (!current || current.etag !== expectedHead.etag ||
+		if (!current || !expectedHead.etag || current.etag !== expectedHead.etag ||
+			current.head.vaultId !== expectedHead.head.vaultId ||
 			current.head.revisionId !== expectedHead.head.revisionId ||
 			current.head.generation !== expectedHead.head.generation) {
 			throw new RemoteHeadChangedError();
@@ -52,26 +57,27 @@ export class RevisionStore {
 		return current;
 	}
 
-	async listAllObjects(prefix = ""): Promise<Array<{ key: string; etag: string; size: number; lastModified: string }>> {
-		const objects = [];
+	async *listPages(prefix = ""): AsyncGenerator<R2ListedObject[]> {
+		const seen = new Set<string>();
 		let continuationToken: string | undefined;
 		do {
 			const page = await this.client.listObjects(prefix, continuationToken);
-			objects.push(...page.objects);
+			yield page.objects;
 			continuationToken = page.nextContinuationToken;
+			if (continuationToken) {
+				if (seen.has(continuationToken)) throw new Error("Repeated R2 listing page.");
+				seen.add(continuationToken);
+			}
 		} while (continuationToken);
-		return objects;
-	}
-
-	async deleteObject(key: string, ifMatch?: string): Promise<void> {
-		await this.client.deleteObject(key, ifMatch);
 	}
 
 	async readRevision(revisionId: string): Promise<RemoteRevision> {
+		if (this.cached?.revisionId === revisionId) return this.cached;
 		const key = await remoteRevisionObjectKey(this.keys, revisionId);
 		const result = await this.client.getObject(key);
 		const revision = await decodeRemoteRevision(this.keys, result.body);
-		if (revision.revisionId !== revisionId) throw new Error("The encrypted revision does not match its requested ID.");
+		if (revision.revisionId !== revisionId) throw new InvalidRemoteDataError("The encrypted revision does not match its requested ID.");
+		this.cached = revision;
 		return revision;
 	}
 
@@ -102,7 +108,7 @@ export class RevisionStore {
 		const result = await this.client.getObject(key);
 		const plaintext = await decryptSyncBlob(this.keys.contentKey, result.body, contentHash);
 		const actualHash = await keyedContentHash(this.keys.contentHashKey, plaintext);
-		if (actualHash !== contentHash.toLowerCase()) throw new Error("The downloaded sync blob failed content verification.");
+		if (actualHash !== contentHash.toLowerCase()) throw new InvalidRemoteDataError("The downloaded sync blob failed content verification.");
 		return plaintext;
 	}
 
@@ -110,8 +116,10 @@ export class RevisionStore {
 	 * Writes an immutable revision first, then atomically advances the head.
 	 * A stale ETag or unexpected existing head commits nothing visible.
 	 */
-	async commitRevision(revision: RemoteRevision, expectedHead?: StoredHead): Promise<StoredHead> {
+	async commitRevision(revision: RemoteRevision, expectedHead?: StoredHead, beforePublish?: () => Promise<void>): Promise<StoredHead> {
 		if (expectedHead) {
+			if (!expectedHead.etag?.trim()) throw new R2MissingEtagError("IF-MATCH", remoteHeadObjectKey());
+			if (expectedHead.head.vaultId !== revision.vaultId) throw new Error("The revision belongs to another vault.");
 			if (revision.parentRevisionId !== expectedHead.head.revisionId) {
 				throw new Error("The new revision does not descend from the expected remote head.");
 			}
@@ -138,7 +146,10 @@ export class RevisionStore {
 		}
 
 		const fullHistory = [
-			{ revisionId: revision.revisionId, generation: revision.generation, createdAt: revision.createdAt },
+			{
+				revisionId: revision.revisionId, generation: revision.generation, createdAt: revision.createdAt,
+				deviceId: revision.deviceId, deviceName: revision.deviceName, changes: revision.changes,
+			},
 			...(expectedHead?.head.history ?? []),
 		];
 		const retainedHistoryIds = retainedRevisionIds(fullHistory, new Date(revision.createdAt));
@@ -149,12 +160,14 @@ export class RevisionStore {
 			generation: revision.generation,
 			history: fullHistory.filter((entry) => retainedHistoryIds.has(entry.revisionId)),
 		};
+		const encryptedHead = await encodeRemoteHead(this.keys, head);
 		try {
-			const result = await this.client.putObject(remoteHeadObjectKey(), await encodeRemoteHead(this.keys, head), {
+			const result = await this.client.putObject(remoteHeadObjectKey(), encryptedHead, {
 				contentType: "application/octet-stream",
 				cacheControl: "no-store",
 				...(expectedHead ? { ifMatch: expectedHead.etag } : { ifNoneMatch: "*" as const }),
-			});
+			}, beforePublish);
+			this.cached = revision;
 			return { head, etag: result.etag };
 		} catch (error) {
 			if (error instanceof R2PreconditionFailedError) throw new RemoteHeadChangedError();

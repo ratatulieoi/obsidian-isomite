@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { deriveKeys, generateSaltBase64 } from "../src/crypto/crypto";
-import { R2Client, R2Transport } from "../src/r2/r2-client";
+import { R2Client } from "../src/r2/r2-client";
+import { memoryTransport } from "./memory-r2";
 import { RevisionStore, RemoteHeadChangedError } from "../src/sync/revision-store";
 import { REMOTE_REVISION_FORMAT, RemoteRevision } from "../src/sync/types";
 
@@ -10,43 +11,6 @@ const credentials = {
 	accessKeyId: "access-key",
 	secretAccessKey: "secret-key",
 };
-
-interface StoredObject {
-	body: Uint8Array;
-	etag: string;
-}
-
-function memoryTransport(): {
-	objects: Map<string, StoredObject>;
-	requests: Array<{ url: string; init: Parameters<R2Transport>[1] }>;
-	transport: R2Transport;
-} {
-	const objects = new Map<string, StoredObject>();
-	const requests: Array<{ url: string; init: Parameters<R2Transport>[1] }> = [];
-	let etagSequence = 0;
-	const transport: R2Transport = async (url, init) => {
-		requests.push({ url, init });
-		const key = decodeURIComponent(new URL(url).pathname.replace(/^\/vault\/?/, ""));
-		const existing = objects.get(key);
-		if (init.method === "GET") {
-			if (!existing) return response(404);
-			return response(200, existing.body, { etag: `"${existing.etag}"` });
-		}
-		if (init.method === "PUT") {
-			if (init.headers["if-none-match"] === "*" && existing) return response(412);
-			if (init.headers["if-match"] && init.headers["if-match"] !== existing?.etag) return response(412);
-			const stored = { body: init.body ?? new Uint8Array(), etag: `etag-${++etagSequence}` };
-			objects.set(key, stored);
-			return response(200, new Uint8Array(), { etag: `"${stored.etag}"` });
-		}
-		return response(405);
-	};
-	return { objects, requests, transport };
-}
-
-function response(status: number, body: Uint8Array = new Uint8Array(), headers: Record<string, string> = {}) {
-	return { status, body, headers, text: new TextDecoder().decode(body) };
-}
 
 function revision(id: string, parentRevisionId: string | null, generation: number, contentHash: string): RemoteRevision {
 	return {

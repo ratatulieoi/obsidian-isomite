@@ -1,81 +1,165 @@
+import { NetworkError, SetupError } from "./src/util/failures";
 import { Notice, Plugin, setIcon } from "obsidian";
-import {
-	DerivedKeys,
-	exportRecoveryKey,
-	importRecoveryKey,
-} from "./src/crypto/crypto";
-import {
-	initializeOrVerifyEncryption,
-	verifyPassphrase,
-	verifyRecoveryKey,
-} from "./src/crypto/bucket-encryption";
+import { DerivedKeys, exportRecoveryKey } from "./src/crypto/crypto";
+import { EncryptionSession } from "./src/crypto/bucket-encryption";
 import { obsidianR2Transport } from "./src/r2/obsidian-request";
-import { R2Client, R2ConnectionResult } from "./src/r2/r2-client";
-import { DEFAULT_SETTINGS, IsomiteSettings, IsomiteSettingTab } from "./src/settings";
-import { decodeLocalBaseline, decodeLocalJournal, encodeLocalBaseline, encodeLocalJournal } from "./src/sync/local-state";
-import { RevisionStore } from "./src/sync/revision-store";
-import { createSyncPlan } from "./src/sync/sync-service";
-import { ObsidianSyncVaultAdapter } from "./src/sync/vault-adapter";
-import { SyncReviewModal } from "./src/sync/review-modal";
-import { commitPreparedSync, prepareSync } from "./src/sync/executor";
-import { resumeSyncJournal } from "./src/sync/journal";
-import { createPairingCode, parsePairingCode } from "./src/sync/pairing";
-import { createVaultZipBackup } from "./src/sync/backup";
-import { SyncCancelledError, SyncProgress } from "./src/sync/progress";
+import { R2Client, R2ConnectionResult, R2Credentials } from "./src/r2/r2-client";
+import { LocalSecrets } from "./src/secrets";
+import { SettingsStore } from "./src/settings-store";
+import { restoredFilename } from "./src/sync/path-guards";
+import { DEFAULT_SETTINGS, IsomiteSettings, IsomiteSettingTab, type SettingsPatch } from "./src/settings";
+import { saveVaultZipBackup } from "./src/sync/backup";
+import { LocalCheckpoints } from "./src/sync/checkpoints";
+import { assertRemoteIdentity, VaultIdentityMismatchError } from "./src/sync/guards";
 import { SyncHistoryModal } from "./src/sync/history-modal";
+import { createIgnoreMatcher, DEFAULT_SCOPE_PATTERNS, reconcileRules, sameRules } from "./src/sync/ignore";
+import { saveUniqueCopy } from "./src/sync/journal";
+import { createPairingCode, parsePairingCode } from "./src/sync/pairing";
+import { canCancel, SyncCancelledError, SyncPhase, SyncProgress } from "./src/sync/progress";
+import { RecoverVaultModal } from "./src/sync/recovery-modal";
+import { SyncReviewModal } from "./src/sync/review-modal";
+import { RevisionStore } from "./src/sync/revision-store";
+import { StaleSyncPlanError } from "./src/sync/scanner";
+import { runSync, SyncResult } from "./src/sync/transaction";
+import { RemoteRevision } from "./src/sync/types";
+import { ObsidianSyncVaultAdapter } from "./src/sync/vault-adapter";
 import { userErrorMessage, UserErrorContext } from "./src/util/error";
 
 export default class IsomitePlugin extends Plugin {
 	settings: IsomiteSettings = { ...DEFAULT_SETTINGS };
-	private cachedEncryptionKeys?: DerivedKeys;
-	private syncBusy = false;
-	private syncRescanQueued?: "manual" | "automatic";
-	private saveSyncTimer?: number;
-	private syncRibbonEl?: HTMLElement;
-	private syncProgressNotice?: Notice;
-	private syncAbortController?: AbortController;
-	private syncCanCancel = false;
+	private secrets!: LocalSecrets;
+	private settingsStore!: SettingsStore;
+	private needsFullScan = true;
+	private session = new EncryptionSession();
+	private connection?: { credentials: R2Credentials; client: R2Client };
+	private cachedStore?: { client: R2Client; keys: DerivedKeys; store: RevisionStore };
+	private saveTail = Promise.resolve();
+	private pendingSaves = 0;
+	private phase?: SyncPhase;
+	private controller?: AbortController;
+	private setupBusy = false;
+	private dirty = new Set<string>();
+	private changes = 0;
+	private rescanQueued = false;
+	private saveTimer?: number;
+	private startupTimer?: number;
+	private ribbon?: HTMLElement;
+	private statusBar?: HTMLElement;
+	private progressNotice?: Notice;
+	private lastPercent = -1;
+	private status = "";
+	private unloaded = false;
 
 	async onload(): Promise<void> {
-		await this.loadSettings();
+		this.unloaded = false;
+		this.secrets = new LocalSecrets(this.app.secretStorage);
+		this.settingsStore = new SettingsStore(this, this.pluginDirectory());
+		this.needsFullScan = true;
+		try {
+			await this.loadSettings();
+			if (this.settingsStore.cleanupWarning) new Notice(this.settingsStore.cleanupWarning, 15000);
+		} catch (error) {
+			new Notice("Isomite could not verify local settings. Keep the plugin folder intact. Check vault permissions, then restart Obsidian.", 15000);
+			throw error;
+		}
 		this.addSettingTab(new IsomiteSettingTab(this.app, this));
-		this.syncRibbonEl = this.addRibbonIcon("refresh-cw", "Sync Isomite", () => {
-			if (this.syncBusy) {
-				if (this.syncCanCancel) {
-					this.syncAbortController?.abort();
-					this.updateSyncProgress({ percent: 75, stage: "Cancelling before commit" });
-				} else {
-					new Notice("Isomite has committed this sync and must finish applying it.");
-				}
-				return;
-			}
-			void this.reviewAndSync(false);
+		this.ribbon = this.addRibbonIcon("refresh-cw", "Sync Isomite", () => {
+			if (!this.phase) void this.reviewAndSync();
+			else if (canCancel(this.phase)) this.controller?.abort();
+			else new Notice("Finishing a confirmed sync. Keep Obsidian open.");
 		});
-		this.addCommand({
-			id: "sync-review",
-			name: "Sync vault",
-			callback: () => void this.reviewAndSync(false),
+		this.statusBar = this.addStatusBarItem();
+		this.refreshStatus();
+		this.addCommand({ id: "sync-review", name: "Sync vault", callback: () => void this.reviewAndSync() });
+		this.addCommand({ id: "sync-verify", name: "Verify all files and review sync", callback: () => void this.reviewAndSync(false, true) });
+		this.addCommand({ id: "sync-history", name: "View sync history", callback: () => {
+			void this.openSyncHistory().catch((error) => new Notice(userErrorMessage("history", error)));
+		} });
+		// A mobile suspension can hide external edits, even with preserved timestamps.
+		if (typeof document !== "undefined") this.registerDomEvent(document, "visibilitychange", () => {
+			this.needsFullScan = true;
 		});
-		this.registerEvent(this.app.vault.on("modify", () => this.scheduleSaveReview()));
-		this.registerEvent(this.app.vault.on("create", () => this.scheduleSaveReview()));
-		this.registerEvent(this.app.vault.on("delete", () => this.scheduleSaveReview()));
-		this.registerEvent(this.app.vault.on("rename", () => this.scheduleSaveReview()));
 		this.app.workspace.onLayoutReady(() => {
-			if (this.settings.syncOnStartup) window.setTimeout(() => void this.reviewAndSync(true), 2_000);
+			if (this.unloaded) return;
+			const changed = (file: { path: string }) => {
+				this.markChanged(file.path, "children" in file);
+			};
+			this.registerEvent(this.app.vault.on("modify", changed));
+			this.registerEvent(this.app.vault.on("create", changed));
+			this.registerEvent(this.app.vault.on("delete", changed));
+			this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+				this.markChanged(oldPath);
+				changed(file);
+			}));
+			if (this.settings.syncOnStartup) this.startupTimer = window.setTimeout(() => void this.reviewAndSync(true), 2000);
 		});
 	}
 
 	onunload(): void {
-		if (this.saveSyncTimer !== undefined) window.clearTimeout(this.saveSyncTimer);
-		this.syncProgressNotice?.hide();
+		this.unloaded = true;
+		window.clearTimeout(this.saveTimer);
+		window.clearTimeout(this.startupTimer);
+		// A host unload is not a user cancellation. Leave any committed plan
+		// on disk and stop the old instance at the next safe boundary.
+		this.controller?.abort();
+		this.progressNotice?.hide();
+		this.resetSession();
 	}
 
 	isSyncBusy(): boolean {
-		return this.syncBusy;
+		return this.setupBusy || this.phase !== undefined;
 	}
 
-	async saveSettings(): Promise<void> {
-		await this.saveData(this.settings);
+	canEditRules(): boolean {
+		return !this.isSyncBusy() && !this.settings.encryptedSyncJournal && (!this.settings.vaultId || this.settings.confirmedIgnorePatterns !== undefined);
+	}
+
+	getSyncStatus(): string {
+		const last = this.settings.lastSuccessfulSync;
+		const state = this.settings.encryptedSyncJournal && !this.phase ? "Interrupted sync. Select Sync to resume." : this.status;
+		return [state, last ? `Last sync: ${new Date(last).toLocaleString()}` : "No completed sync yet"].filter(Boolean).join(" · ");
+	}
+
+	private pluginDirectory(): string {
+		return this.manifest?.dir ?? `${this.app.vault.configDir}/plugins/isomite`;
+	}
+
+	migrationPending(): boolean {
+		return this.secrets.pending;
+	}
+
+	async confirmCredentialBackup(): Promise<void> {
+		if (!this.isSyncReady() || this.isSyncBusy() || this.pendingSaves) throw new SetupError("Finish setup and verify encryption first.");
+		await this.updateSettings({}, true);
+		const warning = this.settingsStore.cleanupWarning;
+		new Notice(warning ?? "Removed previous credentials from Isomite settings. Keep your independent backup.", warning ? 15000 : 6000);
+	}
+
+	/** UI edits become active only after a verified write. Never queue a stale
+	 * snapshot of the journal behind a pending checkpoint publication. */
+	async saveSettings(patch: SettingsPatch = {}): Promise<void> {
+		if (this.isSyncBusy()) throw new SetupError("Wait for the current operation before saving settings.");
+		await this.updateSettings(patch);
+	}
+
+	private async updateSettings(patch: SettingsPatch, confirmBackup = false): Promise<void> {
+		this.pendingSaves++;
+		const write = this.saveTail.then(async () => {
+			const changes = typeof patch === "function" ? patch(this.settings) : patch;
+			if (!changes) return;
+			const next = { ...this.settings, ...changes };
+			const staged = this.secrets.stage(next, confirmBackup);
+			await this.settingsStore.save(staged.data);
+			staged.commit();
+			this.settings = next;
+		});
+		this.saveTail = write.catch(() => undefined);
+		try {
+			await write;
+		} finally {
+			this.pendingSaves--;
+			this.refreshStatus();
+		}
 	}
 
 	async testR2Connection(): Promise<R2ConnectionResult> {
@@ -83,112 +167,114 @@ export default class IsomitePlugin extends Plugin {
 	}
 
 	async initializeOrVerifyEncryption(): Promise<void> {
-		if (this.settings.importedRecoveryKey) {
-			const keys = await importRecoveryKey(this.settings.importedRecoveryKey);
-			await verifyRecoveryKey(this.createR2Client(), keys);
-			this.cachedEncryptionKeys = keys;
-			this.settings.encryptionVerified = true;
-			await this.saveSettings();
-			this.setSyncUiBusy(this.syncBusy);
-			return;
+		await this.withSetup(async () => {
+			const { vaultId, encryptedSyncBaseline, encryptedSyncJournal } = this.settings;
+			await this.unlock(!vaultId && !encryptedSyncBaseline && !encryptedSyncJournal);
+			await this.updateSettings({ encryptionVerified: true });
+		});
+	}
+
+	private async withSetup(action: () => Promise<void>): Promise<void> {
+		if (this.isSyncBusy() || this.pendingSaves || this.unloaded) throw new SetupError("Wait for the current operation to finish.");
+		this.setupBusy = true;
+		try {
+			await action();
+		} finally {
+			this.setupBusy = false;
+			this.refreshStatus();
 		}
-		this.cachedEncryptionKeys = await initializeOrVerifyEncryption(
-			this.createR2Client(),
-			this.settings.passphrase
-		);
-		this.settings.encryptionVerified = true;
-		await this.saveSettings();
-		this.setSyncUiBusy(this.syncBusy);
 	}
 
 	async copyRecoveryKey(): Promise<void> {
-		await this.initializeOrVerifyEncryption();
-		if (!this.cachedEncryptionKeys) throw new Error("Encryption keys are not available.");
-		await navigator.clipboard.writeText(await exportRecoveryKey(this.cachedEncryptionKeys));
+		await navigator.clipboard.writeText(await exportRecoveryKey((await this.unlock()).keys));
 	}
 
 	async copyPairingCode(): Promise<void> {
-		if (!this.settings.vaultId || !this.settings.encryptedSyncBaseline) {
-			throw new Error("Complete the first sync before pairing another device.");
-		}
-		if (!this.settings.accessKeyId || !this.settings.secretAccessKey) {
-			throw new Error("R2 credentials are incomplete.");
-		}
-		await this.initializeOrVerifyEncryption();
-		const encryption = this.settings.importedRecoveryKey
-			? { type: "recoveryKey" as const, value: this.settings.importedRecoveryKey }
-			: { type: "passphrase" as const, value: this.settings.passphrase };
-		const pairingCode = createPairingCode({
-			vaultId: this.settings.vaultId,
-			endpoint: this.settings.endpoint,
-			bucket: this.settings.bucket,
-			accessKeyId: this.settings.accessKeyId,
-			secretAccessKey: this.settings.secretAccessKey,
-			encryption,
+		const { vaultId, encryptedSyncBaseline, importedRecoveryKey, passphrase } = this.settings;
+		if (!vaultId || !encryptedSyncBaseline) throw new SetupError("Complete the first sync before pairing another device.");
+		const { store } = await this.unlock();
+		const head = await store.readHead();
+		if (head?.head.vaultId !== vaultId) throw new VaultIdentityMismatchError();
+		const code = createPairingCode({
+			...this.credentials(), vaultId,
+			encryption: importedRecoveryKey ? { type: "recoveryKey", value: importedRecoveryKey } : { type: "passphrase", value: passphrase },
 		});
-		await navigator.clipboard.writeText(pairingCode);
+		await navigator.clipboard.writeText(code);
 	}
 
 	async importPairingCode(value: string): Promise<void> {
-		if (this.settings.encryptedSyncBaseline || this.settings.encryptedSyncJournal) {
-			throw new Error("This device already has sync state and cannot import a pairing code.");
-		}
 		const pairing = parsePairingCode(value);
-		const previous = { ...this.settings };
-		this.settings.endpoint = pairing.endpoint;
-		this.settings.bucket = pairing.bucket;
-		this.settings.accessKeyId = pairing.accessKeyId;
-		this.settings.secretAccessKey = pairing.secretAccessKey;
-		this.settings.vaultId = pairing.vaultId;
-		this.settings.passphrase = pairing.encryption.type === "passphrase" ? pairing.encryption.value : "";
-		this.settings.importedRecoveryKey = pairing.encryption.type === "recoveryKey" ? pairing.encryption.value : "";
-		this.clearCachedEncryptionKeys();
-		try {
-			const connection = await this.testR2Connection();
-			if (connection.objectCount === 0) throw new Error("The pairing bucket is empty.");
-			const client = this.createR2Client();
-			let keys: DerivedKeys;
-			if (pairing.encryption.type === "recoveryKey") {
-				keys = await importRecoveryKey(pairing.encryption.value);
-				await verifyRecoveryKey(client, keys);
-			} else {
-				keys = await verifyPassphrase(client, pairing.encryption.value);
-			}
-			this.cachedEncryptionKeys = keys;
-			const remoteHead = await new RevisionStore(this.createR2Client(), keys).readHead();
-			if (!remoteHead || remoteHead.head.vaultId !== pairing.vaultId) {
-				throw new Error("The pairing code does not match the Isomite vault in R2.");
-			}
-			this.settings.setupMode = "initialize";
-			this.settings.encryptionVerified = true;
-			await this.saveSettings();
-		} catch (error) {
-			this.cachedEncryptionKeys = undefined;
-			this.settings = previous;
-			this.setSyncUiBusy(this.syncBusy);
-			throw error;
+		await this.connectExisting({
+			endpoint: pairing.endpoint, bucket: pairing.bucket,
+			accessKeyId: pairing.accessKeyId, secretAccessKey: pairing.secretAccessKey,
+			passphrase: pairing.encryption.type === "passphrase" ? pairing.encryption.value : "",
+			importedRecoveryKey: pairing.encryption.type === "recoveryKey" ? pairing.encryption.value : "",
+		}, pairing.vaultId);
+	}
+
+	async recoverExistingVault(): Promise<void> {
+		await this.connectExisting({ ...this.credentials(), passphrase: this.settings.passphrase, importedRecoveryKey: this.settings.importedRecoveryKey });
+	}
+
+	private async connectExisting(candidate: R2Credentials & { passphrase: string; importedRecoveryKey: string }, expected?: string): Promise<void> {
+		if (this.settings.encryptedSyncBaseline || this.settings.encryptedSyncJournal) {
+			throw new SetupError("This device already has sync state and cannot import a pairing code.");
 		}
+		await this.withSetup(async () => {
+			const client = new R2Client(candidate, obsidianR2Transport);
+			const keys = await this.session.unlock(client, candidate.passphrase, candidate.importedRecoveryKey);
+			const store = new RevisionStore(client, keys);
+			const remote = await store.readHead();
+			if (!remote) throw new SetupError("The pairing bucket is empty.");
+			if (expected && remote.head.vaultId !== expected) throw new VaultIdentityMismatchError();
+			const revision = await store.readRevision(remote.head.revisionId);
+			if (revision.vaultId !== remote.head.vaultId || revision.generation !== remote.head.generation) throw new VaultIdentityMismatchError();
+			if (!expected && !await this.confirmRecovery(candidate.bucket, revision)) return;
+			await store.revalidateHead(remote);
+			if (this.unloaded) throw new SyncCancelledError();
+			// An unpublished device draft may add exclusions but cannot remove
+			// any protections from a vault it has never reviewed.
+			const rules = reconcileRules(revision.ignorePatterns, undefined,
+				this.settings.ignorePatternsDirty ? this.settings.customIgnorePatterns : undefined);
+			await this.updateSettings({
+				...candidate, vaultId: revision.vaultId, firstUpload: undefined, encryptionVerified: true, setupMode: "initialize",
+				customIgnorePatterns: [...rules], confirmedIgnorePatterns: [...revision.ignorePatterns],
+				ignorePatternsDirty: !sameRules(rules, revision.ignorePatterns),
+			});
+			this.connection = { client, credentials: this.credentials() };
+			this.cachedStore = { client, keys, store };
+		});
+	}
+
+	private confirmRecovery(bucket: string, revision: RemoteRevision): Promise<boolean> {
+		return new RecoverVaultModal(this.app, bucket, revision).confirm();
 	}
 
 	async importAndVerifyRecoveryKey(value: string): Promise<void> {
-		if (!value) throw new Error("Paste a recovery key first.");
-		const keys = await importRecoveryKey(value);
-		await verifyRecoveryKey(this.createR2Client(), keys);
-		this.settings.importedRecoveryKey = value;
-		this.cachedEncryptionKeys = keys;
-		this.settings.encryptionVerified = true;
-		await this.saveSettings();
-		this.setSyncUiBusy(this.syncBusy);
+		if (!value) throw new SetupError("Paste a recovery key first.");
+		await this.withSetup(async () => {
+			await this.session.unlock(this.createR2Client(), this.settings.passphrase, value);
+			if (this.unloaded) throw new SyncCancelledError();
+			await this.updateSettings({ importedRecoveryKey: value, encryptionVerified: true });
+		});
 	}
 
 	clearCachedEncryptionKeys(): void {
-		this.cachedEncryptionKeys = undefined;
+		this.resetSession();
 		this.settings.encryptionVerified = false;
-		this.setSyncUiBusy(this.syncBusy);
+		this.refreshStatus();
+	}
+
+	private resetSession(): void {
+		this.session.clear();
+		this.connection = undefined;
+		this.cachedStore = undefined;
 	}
 
 	isSyncReady(): boolean {
-		return this.settings.setupMode !== "pair" && this.hasConnectionSettings() && this.settings.encryptionVerified;
+		const s = this.settings;
+		return !!(s.setupMode !== "pair" && s.endpoint && s.bucket && s.accessKeyId && s.secretAccessKey &&
+			(s.passphrase || s.importedRecoveryKey) && s.encryptionVerified);
 	}
 
 	getEncryptionStatus(): "missing" | "unverified" | "encrypted" {
@@ -197,307 +283,260 @@ export default class IsomitePlugin extends Plugin {
 	}
 
 	async openSyncHistory(): Promise<void> {
-		if (!this.isSyncReady()) throw new Error("Complete R2 setup and verify vault encryption first.");
-		await this.initializeOrVerifyEncryption();
-		const keys = this.cachedEncryptionKeys;
-		if (!keys) throw new Error("Vault encryption is not unlocked.");
-		const store = new RevisionStore(this.createR2Client(), keys);
-		const head = await store.readHead();
-		if (!head) throw new Error("Sync once before viewing history.");
-		new SyncHistoryModal(this.app, head.head, store).open();
+		if (!this.isSyncReady()) throw new SetupError("Complete R2 setup and verify vault encryption first.");
+		const { store } = await this.unlock();
+		const remote = await store.readHead();
+		if (!remote) throw new SetupError("Sync once before viewing history.");
+		assertRemoteIdentity(this.settings.vaultId, remote.head);
+		const canRestore = () => !this.isSyncBusy() && !this.unloaded && !this.settings.encryptedSyncJournal &&
+			this.cachedStore?.store === store && this.settings.vaultId === remote.head.vaultId;
+		new SyncHistoryModal(this.app, remote.head, store, {
+			canRestore,
+			restore: async (file, bytes) => {
+				if (!canRestore()) throw new SetupError("Finish syncing and reopen history first.");
+				this.setupBusy = true;
+				try {
+					const name = restoredFilename(file.path);
+					return await saveUniqueCopy(new ObsidianSyncVaultAdapter(this.app, this.pluginDirectory()), `Restored/${name}`, bytes, "restored");
+				} finally {
+					this.setupBusy = false;
+				}
+			},
+		}).open();
 	}
 
-	async reviewAndSync(automatic = false): Promise<void> {
+	async reviewAndSync(automatic = false, verifyAll = false): Promise<void> {
+		if (this.pendingSaves) await this.saveTail;
+		if (this.unloaded) return;
 		if (!this.isSyncReady()) {
 			if (!automatic) new Notice("Complete R2 setup and verify vault encryption before syncing.");
 			return;
 		}
-		if (this.syncBusy) {
-			if (!automatic) new Notice("Isomite sync is already in progress.");
-			else if (!this.syncRescanQueued) this.syncRescanQueued = "automatic";
+		if (this.pendingSaves || this.isSyncBusy()) {
+			if (automatic) this.rescanQueued = true;
+			else new Notice("Isomite is already busy.");
 			return;
 		}
-		this.syncBusy = true;
-		this.syncAbortController = new AbortController();
-		this.syncCanCancel = true;
-		this.setSyncUiBusy(true);
-		this.updateSyncProgress({ percent: 1, stage: "Starting sync" });
+		this.controller = new AbortController();
+		this.setPhase("checking");
+		this.lastPercent = -1;
+		const signal = this.controller.signal;
+		const progress = (value: SyncProgress) => { if (!automatic) this.showProgress(value); };
+		const dirty = this.dirty;
+		this.dirty = new Set();
+		const start = this.changes;
+		const fullScan = verifyAll || this.needsFullScan || !this.app.workspace.layoutReady;
+		this.needsFullScan = false;
+		let completed = false;
 		try {
-			this.updateSyncProgress({ percent: 5, stage: "Verifying encryption" });
-			await this.initializeOrVerifyEncryption();
-			const keys = this.cachedEncryptionKeys;
-			if (!keys) throw new Error("Encryption keys are not available.");
-			const client = this.createR2Client();
-			const store = new RevisionStore(client, keys);
-			this.updateSyncProgress({ percent: 10, stage: "Reading sync state" });
-			const vault = new ObsidianSyncVaultAdapter(this.app);
-			const persistence = {
-				save: async (journal: Parameters<typeof encodeLocalJournal>[1] | undefined) => {
-					this.settings.encryptedSyncJournal = journal ? await encodeLocalJournal(keys, journal) : "";
-					await this.saveSettings();
+			progress({ percent: 5, stage: "Verifying encryption" });
+			const { store, keys } = await this.unlock();
+			const pluginDir = this.pluginDirectory();
+			const vault = new ObsidianSyncVaultAdapter(this.app, pluginDir);
+			const s = this.settings;
+			const initial = !s.vaultId && !s.encryptedSyncBaseline;
+			const firstUploadId = !s.encryptedSyncBaseline && s.firstUpload?.endpoint === s.endpoint && s.firstUpload.bucket === s.bucket
+				? s.firstUpload.vaultId : undefined;
+			const draft = initial || s.ignorePatternsDirty ? [...s.customIgnorePatterns] : undefined;
+			const configDir = this.app.vault.configDir;
+			const checkpoints = new LocalCheckpoints(this.app.vault.adapter, this.pluginDirectory(), keys, s,
+				async (refs, baseline, approvedDraft) => {
+					const patch: Partial<IsomiteSettings> = { ...refs };
+					if (baseline) {
+						patch.vaultId = baseline.vaultId;
+						patch.firstUpload = undefined;
+						patch.lastSuccessfulSync = baseline.completedAt;
+						if (baseline.ignorePatterns) {
+							patch.confirmedIgnorePatterns = [...baseline.ignorePatterns];
+							const pending = this.settings.ignorePatternsDirty ? this.settings.customIgnorePatterns : undefined;
+							patch.customIgnorePatterns = reconcileRules(baseline.ignorePatterns, approvedDraft, pending);
+							patch.ignorePatternsDirty = !sameRules(patch.customIgnorePatterns, baseline.ignorePatterns);
+						}
+					}
+					await this.updateSettings(patch);
+				});
+			let skipped: string[] = [];
+			const recovered = new Set<string>();
+			const result = await this.settingsStore.withSyncLock(() => runSync({
+				onSkipped: (paths) => { skipped = paths; },
+				onRecoveryCopy: (path) => recovered.add(path),
+				vault, store, keys, configDir, pluginDir, checkpoints, draft, progress, signal, automatic, dirty, fullScan,
+				vaultId: s.vaultId, firstUploadId, deviceId: s.deviceId, deviceName: s.deviceName, confirmedRules: s.confirmedIgnorePatterns,
+				resetEmptySetup: (rules) => this.updateSettings({ vaultId: "", customIgnorePatterns: [...rules] }),
+				beginUpload: (vaultId) => this.updateSettings({
+					firstUpload: { endpoint: s.endpoint, bucket: s.bucket, vaultId },
+					// After a fresh review, retry this approved first upload instead of
+					// rechecking an older embedded plan against newly staged blobs.
+					encryptedSyncJournal: "",
+				}),
+				phase: (phase) => this.setPhase(phase),
+				assertCurrent: () => {
+					if (this.needsFullScan || this.changes !== start || store !== this.cachedStore?.store ||
+						(draft && !sameRules(draft, this.settings.customIgnorePatterns))) throw new StaleSyncPlanError("vault");
 				},
-			};
-			if (this.settings.encryptedSyncJournal) {
-				const journal = await decodeLocalJournal(keys, this.settings.encryptedSyncJournal);
-				if (journal.phase === "prepared") {
-					this.settings.encryptedSyncJournal = "";
-					await this.saveSettings();
-				} else {
-					this.updateSyncProgress({ percent: 85, stage: "Finishing previously committed sync" });
-					const baseline = await resumeSyncJournal(
-						journal,
-						vault,
-						store,
-						keys,
-						persistence,
-						(progress) => this.updateSyncProgress(progress)
-					);
-					this.settings.encryptedSyncBaseline = await encodeLocalBaseline(keys, baseline);
-					this.settings.vaultId = baseline.vaultId;
-					await this.saveSettings();
-					this.finishSyncProgress("Isomite finished the interrupted sync. Select Sync again to check for newer changes.");
-					return;
-				}
-			}
-			const baseline = this.settings.encryptedSyncBaseline
-				? await decodeLocalBaseline(keys, this.settings.encryptedSyncBaseline)
-				: undefined;
-			const remoteHead = await store.readHead();
-			let adoptEstablishedRemote = false;
-			const adoptLocalOverRemote = false;
-			if (remoteHead && !baseline) {
-				if (this.settings.vaultId === remoteHead.head.vaultId) {
-					adoptEstablishedRemote = true;
-				} else {
-					throw new Error("Choose “Pair to existing Isomite vault” and import its pairing code.");
-				}
-			}
-			if (!remoteHead) {
-				if (!baseline) this.settings.vaultId = `vault-${crypto.randomUUID()}`;
-				await this.saveSettings();
-			}
-			const requestedIgnorePatterns = this.settings.ignorePatternsDirty
-				? this.settings.customIgnorePatterns
-				: undefined;
-			this.updateSyncProgress({ percent: 15, stage: "Scanning local and R2 files" });
-			const planned = await createSyncPlan({
-				vault,
-				store,
-				keys,
-				baseline,
-				localVaultId: this.settings.vaultId,
-				adoptEstablishedRemote,
-				adoptLocalOverRemote,
-				requestedIgnorePatterns,
-				configDir: this.app.vault.configDir,
-				readBase: async (_path, contentHash) => store.getBlob(contentHash),
-				onProgress: (progress) => this.updateSyncProgress(progress),
-				signal: this.syncAbortController.signal,
-			});
-			if (this.syncAbortController.signal.aborted) throw new SyncCancelledError();
-			this.updateSyncProgress({ percent: 30, stage: "Sync plan ready" });
-			const changes = planned.plan.entries.filter((entry) => entry.action !== "noop");
-			if (planned.plan.rebuildingSyncState) {
-				new Notice("This device's saved sync state did not match R2. Isomite safely compared both sides again.", 10_000);
-			}
-			const ignoreRulesChanged = requestedIgnorePatterns !== undefined &&
-				JSON.stringify([...requestedIgnorePatterns].sort()) !== JSON.stringify([...planned.remoteIgnorePatterns].sort());
-			planned.plan.ignoreRulesChanged = ignoreRulesChanged;
-			if (!changes.length && !ignoreRulesChanged) {
-				if (planned.plan.rebuildingSyncState && planned.remoteHead) {
-					const repairedBaseline = {
-						format: "isomite-sync-baseline-v1" as const,
-						vaultId: planned.remoteHead.head.vaultId,
-						revisionId: planned.remoteHead.head.revisionId,
-						generation: planned.remoteHead.head.generation,
-						files: await Promise.all(planned.remoteFiles.map(async (file) => ({
-							...file,
-							mtime: (await vault.stat(file.path))?.mtime,
-						}))),
-					};
-					this.settings.encryptedSyncBaseline = await encodeLocalBaseline(keys, repairedBaseline);
-					this.settings.vaultId = repairedBaseline.vaultId;
-					await this.saveSettings();
-					this.finishSyncProgress("Isomite repaired this device's sync state. Your vault is up to date.");
-					return;
-				}
-				this.finishSyncProgress("Isomite is up to date.");
-				return;
-			}
-			if (automatic) {
-				const changeCount = changes.length + (ignoreRulesChanged ? 1 : 0);
-				this.finishSyncProgress(`Isomite found ${changeCount} pending change${changeCount === 1 ? "" : "s"}. Select the ribbon Sync button to continue.`);
-				return;
-			}
-			this.updateSyncProgress({ percent: 30, stage: "Waiting for confirmation" });
-			const review = await new SyncReviewModal(this.app, planned.plan).openAndWait();
-			if (this.syncAbortController.signal.aborted) throw new SyncCancelledError();
-			if (!review.approved) {
-				this.finishSyncProgress("Isomite sync cancelled. No changes were applied.");
-				return;
-			}
-			if (planned.plan.mode === "initialUpload") {
-				this.updateSyncProgress({ percent: 30, stage: "Creating first-sync backup" });
-				const archive = await createVaultZipBackup(
-					vault,
-					requestedIgnorePatterns ?? planned.remoteIgnorePatterns,
-					(progress) => this.updateSyncProgress(progress),
-					this.syncAbortController.signal
-				);
-				await this.saveFirstSyncBackup(archive);
-			}
-			if (this.syncAbortController.signal.aborted) throw new SyncCancelledError();
-			this.updateSyncProgress({ percent: 35, stage: "Preparing confirmed changes" });
-			const prepared = await prepareSync({
-				plan: planned.plan,
-				vault,
-				store,
-				keys,
-				vaultId: this.settings.vaultId,
-				deviceId: this.settings.deviceId,
-				deviceName: this.settings.deviceName,
-				remoteFiles: planned.remoteFiles,
-				remoteIgnorePatterns: planned.remoteIgnorePatterns,
-				remoteHead: planned.remoteHead,
-				ignorePatterns: requestedIgnorePatterns ?? planned.remoteIgnorePatterns,
-				decisions: review.decisions,
-				onProgress: (progress) => this.updateSyncProgress(progress),
-				signal: this.syncAbortController.signal,
-			});
-			this.syncCanCancel = false;
-			this.setSyncUiBusy(true);
-			this.updateSyncProgress({ percent: 78, stage: "Committing sync; do not close Obsidian" });
-			await commitPreparedSync(prepared, store, persistence, vault, keys, planned.remoteHead);
-			this.updateSyncProgress({ percent: 85, stage: "Applying committed local changes" });
-			const completedBaseline = await resumeSyncJournal(
-				prepared.journal,
-				vault,
-				store,
-				keys,
-				persistence,
-				(progress) => this.updateSyncProgress(progress)
-			);
-			this.settings.encryptedSyncBaseline = await encodeLocalBaseline(keys, completedBaseline);
-			this.settings.vaultId = completedBaseline.vaultId;
-			this.settings.ignorePatternsDirty = false;
-			await this.saveSettings();
-			const changeCount = changes.length + (ignoreRulesChanged ? 1 : 0);
-			this.finishSyncProgress(`Isomite sync complete. Applied ${changeCount} change${changeCount === 1 ? "" : "s"}.`);
+				observeRules: async (rules) => {
+					if (s.confirmedIgnorePatterns && sameRules(s.confirmedIgnorePatterns, rules) && !s.ignorePatternsDirty) return;
+					await this.updateSettings({ customIgnorePatterns: [...rules], confirmedIgnorePatterns: [...rules], ignorePatternsDirty: false });
+				},
+				review: (plan) => new SyncReviewModal(this.app, plan, {
+					readLocal: (path) => vault.readFile(path), readRemote: (hash) => store.getBlob(hash), signal,
+				}).openAndWait(),
+				backup: async (rules) => {
+					const path = await saveVaultZipBackup(vault, this.app.vault.adapter, this.app.vault.getName(), rules, progress, signal);
+					new Notice(`Created local, unencrypted first-sync backup: ${path}`, 10000);
+				},
+			}));
+			completed = result.kind === "unchanged" || result.kind === "synced";
+			this.showResult(result, automatic, skipped, [...recovered]);
 		} catch (error) {
 			if (error instanceof SyncCancelledError) {
-				this.finishSyncProgress("Isomite sync cancelled before commit. No changes were applied.");
+				this.status = "Sync cancelled";
+				if (!automatic && !this.unloaded) new Notice("Sync cancelled. No notes were changed by this attempt.");
 			} else {
-				const context: UserErrorContext = this.syncCanCancel
-					? "sync"
-					: this.settings.encryptedSyncJournal
-						? "sync-after-commit"
-						: "sync-commit";
-				this.finishSyncProgress(userErrorMessage(context, error), 12_000);
+				if (error instanceof StaleSyncPlanError) this.dirty.add(error.path);
+				const context: UserErrorContext = this.phase === "applying" ? "sync-after-commit" :
+					this.phase === "committing" || this.phase === "reconciling" ? "sync-commit" : "sync";
+				const message = userErrorMessage(context, error);
+				this.status = error instanceof NetworkError ? "Offline" : "Sync needs attention";
+				if (!this.unloaded) new Notice(message, 12000);
 			}
 		} finally {
-			this.syncBusy = false;
-			this.syncCanCancel = false;
-			this.syncAbortController = undefined;
-			this.setSyncUiBusy(false);
-			if (this.syncRescanQueued) {
-				const queued = this.syncRescanQueued;
-				this.syncRescanQueued = undefined;
-				window.setTimeout(() => void this.reviewAndSync(queued === "automatic"), 0);
+			if (!completed) {
+				this.needsFullScan ||= fullScan;
+				for (const path of dirty) this.dirty.add(path);
+			}
+			this.controller = undefined;
+			this.phase = undefined;
+			this.progressNotice?.hide();
+			this.progressNotice = undefined;
+			this.refreshStatus();
+			if (this.rescanQueued && !this.unloaded) {
+				this.rescanQueued = false;
+				void this.reviewAndSync(true);
 			}
 		}
 	}
 
-	private setSyncUiBusy(busy: boolean): void {
-		if (!this.syncRibbonEl) return;
-		const disabled = (!busy && !this.isSyncReady()) || (busy && !this.syncCanCancel);
-		this.syncRibbonEl.toggleClass("is-disabled", disabled);
-		this.syncRibbonEl.setAttribute("aria-disabled", String(disabled));
-		this.syncRibbonEl.setAttribute(
-			"aria-label",
-			!busy && !this.isSyncReady()
-				? "Complete R2 setup and verify vault encryption before syncing"
-				: !busy
-					? "Sync Isomite"
-					: this.syncCanCancel
-						? "Cancel Isomite sync before commit"
-						: "Isomite sync committed; finishing"
-		);
-		setIcon(this.syncRibbonEl, !busy ? "refresh-cw" : this.syncCanCancel ? "square" : "loader-circle");
+	private showResult(result: SyncResult, automatic: boolean, skipped: string[], recovered: string[]): void {
+		switch (result.kind) {
+			case "interrupted": this.status = "Interrupted sync. Select Sync to resume."; break;
+			case "resumed": this.status = "Finished interrupted sync. Select Sync to check for newer changes."; break;
+			case "empty": this.status = "No files in scope. Add a file or change sync scope before the first upload."; break;
+			case "unchanged": this.status = "Up to date"; break;
+			case "pending": this.status = `${result.count} pending change${result.count === 1 ? "" : "s"}. Select Sync to review.`; break;
+			case "synced": this.status = `Applied ${result.count} change${result.count === 1 ? "" : "s"}`; break;
+		}
+		if (skipped.length) {
+			const action = result.kind === "unchanged" ? "Other files match" : this.status.replace(/\.$/, "");
+			const paths = skipped.length === 1 ? skipped[0] : `${skipped.length} paths, including ${skipped[0]}`;
+			this.status = `${action}. Skipped ${paths}. Rename nonportable files locally or restore a copy from history.`;
+		}
+		if (recovered.length) {
+			const copies = recovered.length === 1 ? recovered[0] : `${recovered.length} recovery copies, including ${recovered[0]}`;
+			this.status = `${this.status.replace(/\.$/, "")}. Saved unexpected local changes in ${copies}. Review before syncing again.`;
+		}
+		if (!this.unloaded && (!automatic || (result.kind !== "unchanged" && result.kind !== "empty"))) new Notice(`Isomite: ${this.status}`, 6000);
 	}
 
-	private updateSyncProgress(progress: SyncProgress): void {
-		const message = `Isomite sync ${progress.percent}% — ${progress.stage}`;
-		if (this.syncProgressNotice) this.syncProgressNotice.setMessage(message);
-		else this.syncProgressNotice = new Notice(message, 0);
-		this.syncProgressNotice.containerEl.setAttribute("role", "progressbar");
-		this.syncProgressNotice.containerEl.setAttribute("aria-valuemin", "0");
-		this.syncProgressNotice.containerEl.setAttribute("aria-valuemax", "100");
-		this.syncProgressNotice.containerEl.setAttribute("aria-valuenow", String(progress.percent));
+	private setPhase(phase: SyncPhase): void {
+		this.phase = phase;
+		this.refreshStatus();
 	}
 
-	private finishSyncProgress(stage: string, duration = 6_000): void {
-		this.syncProgressNotice?.hide();
-		this.syncProgressNotice = undefined;
-		new Notice(stage, duration);
+	private refreshStatus(): void {
+		if (this.unloaded) return;
+		const cancel = this.phase && canCancel(this.phase);
+		const status = this.phase ? `Isomite: ${this.phase}` : `Isomite: ${this.getSyncStatus()}`;
+		this.statusBar?.setText(status);
+		if (!this.ribbon) return;
+		const disabled = this.phase ? !cancel : !this.isSyncReady();
+		this.ribbon.toggleClass("is-disabled", disabled);
+		this.ribbon.setAttribute("aria-disabled", String(disabled));
+		this.ribbon.setAttribute("aria-label", cancel ? "Cancel sync before commit" : this.phase ? status : `Sync · ${status}`);
+		setIcon(this.ribbon, !this.phase ? "refresh-cw" : cancel ? "square" : "loader-circle");
 	}
 
-	private async saveFirstSyncBackup(archive: Uint8Array): Promise<void> {
-		const baseName = this.app.vault.getName().replace(/[^A-Za-z0-9._-]/g, "-") || "vault";
-		const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-		const path = `.isomite-backups/${baseName}-before-first-sync-${stamp}.zip`;
-		const adapter = this.app.vault.adapter;
-		if (!(await adapter.exists(".isomite-backups"))) await adapter.mkdir(".isomite-backups");
-		await adapter.writeBinary(path, archive.buffer.slice(archive.byteOffset, archive.byteOffset + archive.byteLength) as ArrayBuffer);
-		new Notice(`Created required first-sync backup: ${path}`, 10_000);
+	private showProgress(progress: SyncProgress): void {
+		if (this.unloaded || this.lastPercent === progress.percent) return;
+		this.lastPercent = progress.percent;
+		const message = `Isomite ${progress.percent}% · ${progress.stage}`;
+		if (this.progressNotice) this.progressNotice.setMessage(message);
+		else this.progressNotice = new Notice(message, 0);
+		const el = this.progressNotice.containerEl;
+		el.setAttribute("role", "progressbar");
+		el.setAttribute("aria-label", progress.stage);
+		el.setAttribute("aria-valuenow", String(progress.percent));
 	}
 
-	private scheduleSaveReview(): void {
+	private markChanged(path: string, folder = false): void {
+		if (createIgnoreMatcher([], this.app.vault.configDir, this.pluginDirectory()).matches(path)) return;
+		if (folder) this.needsFullScan = true;
+		this.changes++;
+		this.dirty.add(path);
+		if (!this.phase) {
+			this.status = "Local changes";
+			this.refreshStatus();
+		}
 		if (!this.settings.syncOnSave) return;
-		if (this.saveSyncTimer !== undefined) window.clearTimeout(this.saveSyncTimer);
-		this.saveSyncTimer = window.setTimeout(() => {
-			this.saveSyncTimer = undefined;
-			void this.reviewAndSync(true);
-		}, 30_000);
+		window.clearTimeout(this.saveTimer);
+		this.saveTimer = window.setTimeout(() => {
+			if (this.settings.syncOnSave) void this.reviewAndSync(true);
+		}, 30000);
 	}
 
-	private hasConnectionSettings(): boolean {
-		return Boolean(
-			this.settings.endpoint &&
-			this.settings.bucket &&
-			this.settings.accessKeyId &&
-			this.settings.secretAccessKey
-		);
+	private credentials(): R2Credentials {
+		const { endpoint, bucket, accessKeyId, secretAccessKey } = this.settings;
+		return { endpoint, bucket, accessKeyId, secretAccessKey };
 	}
 
 	private createR2Client(): R2Client {
-		return new R2Client(
-			{
-				endpoint: this.settings.endpoint,
-				bucket: this.settings.bucket,
-				accessKeyId: this.settings.accessKeyId,
-				secretAccessKey: this.settings.secretAccessKey,
-			},
-			obsidianR2Transport
-		);
+		const credentials = this.credentials();
+		const old = this.connection?.credentials;
+		if (!old || old.endpoint !== credentials.endpoint || old.bucket !== credentials.bucket ||
+			old.accessKeyId !== credentials.accessKeyId || old.secretAccessKey !== credentials.secretAccessKey) {
+			this.resetSession();
+			this.connection = { credentials, client: new R2Client(credentials, obsidianR2Transport) };
+		}
+		return this.connection!.client;
+	}
+
+	private async unlock(initialize = false) {
+		const client = this.createR2Client();
+		const { passphrase, importedRecoveryKey } = this.settings;
+		const keys = await this.session.unlock(client, passphrase, importedRecoveryKey, initialize);
+		if (this.unloaded || this.connection?.client !== client || this.settings.passphrase !== passphrase ||
+			this.settings.importedRecoveryKey !== importedRecoveryKey) throw new SyncCancelledError();
+		if (this.cachedStore?.keys !== keys || this.cachedStore.client !== client) {
+			this.cachedStore = { client, keys, store: new RevisionStore(client, keys) };
+		}
+		return this.cachedStore;
 	}
 
 	private async loadSettings(): Promise<void> {
-		const saved = (await this.loadData()) as Partial<IsomiteSettings> | null;
-		this.settings = { ...DEFAULT_SETTINGS, ...(saved ?? {}) };
-		if (!Array.isArray(this.settings.customIgnorePatterns)) this.settings.customIgnorePatterns = [];
-		if (typeof this.settings.deviceName !== "string") this.settings.deviceName = "";
-		if (typeof this.settings.encryptionVerified !== "boolean") this.settings.encryptionVerified = false;
-		if (typeof this.settings.ignorePatternsDirty !== "boolean") this.settings.ignorePatternsDirty = false;
-		if (this.settings.setupMode !== "initialize" && this.settings.setupMode !== "pair") this.settings.setupMode = "initialize";
-		let changed = false;
-		if (!this.settings.deviceId) {
-			this.settings.deviceId = `device-${crypto.randomUUID()}`;
-			changed = true;
+		const saved = await this.settingsStore.load();
+		this.settings = { ...DEFAULT_SETTINGS, ...this.secrets.load(saved) };
+		const s = this.settings;
+		if (!s.deviceId) s.deviceId = `device-${crypto.randomUUID()}`;
+		if (typeof s.deviceName !== "string" || !s.deviceName.trim()) s.deviceName = "My device";
+		if (!["initialize", "pair"].includes(s.setupMode)) s.setupMode = "initialize";
+		if (!Array.isArray(s.customIgnorePatterns)) s.customIgnorePatterns = [...DEFAULT_SCOPE_PATTERNS];
+		// A legacy pre-sync draft predates the privacy switches. Keep its custom
+		// exclusions but never infer an opt-in from the absence of new rules.
+		if (!s.vaultId && !s.encryptedSyncBaseline && !s.confirmedIgnorePatterns && saved.scopeVersion !== 1) {
+			s.customIgnorePatterns = [...new Set([...DEFAULT_SCOPE_PATTERNS, ...s.customIgnorePatterns])].sort();
 		}
-		if (!this.settings.deviceName.trim()) {
-			this.settings.deviceName = "My device";
-			changed = true;
+		if (typeof s.encryptionVerified !== "boolean") s.encryptionVerified = false;
+		if (typeof s.ignorePatternsDirty !== "boolean") s.ignorePatternsDirty = false;
+		if (this.secrets.missingSecrets) new Notice("Isomite could not load saved secrets. Re-enter credentials in settings before syncing.", 10000);
+		s.scopeVersion = 1;
+		if (!saved.deviceId || saved.deviceName !== s.deviceName || this.secrets.needsMigration || saved.scopeVersion !== 1) {
+			try {
+				await this.saveSettings();
+				if (this.migrationPending()) new Notice("Back up your credentials outside the vault, then confirm the backup in Isomite settings. Until then, existing plaintext credentials stay in settings.", 12000);
+			} catch {
+				s.encryptionVerified = false;
+				new Notice("Could not save Isomite settings. Check Obsidian secret storage and vault write permissions before syncing.", 12000);
+			}
 		}
-		if (changed) await this.saveSettings();
 	}
 }

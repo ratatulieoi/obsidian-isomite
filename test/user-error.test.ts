@@ -1,21 +1,27 @@
 import { describe, expect, it } from "vitest";
+import { PassphraseMismatchError } from "../src/crypto/bucket-encryption";
+import { R2HttpError } from "../src/r2/r2-client";
+import { CheckpointError } from "../src/sync/checkpoints";
+import { RemoteHeadChangedError } from "../src/sync/revision-store";
+import { StaleSyncPlanError } from "../src/sync/scanner";
+import { InvalidPairingError, InvalidRecoveryKeyError } from "../src/util/failures";
 import { userErrorMessage } from "../src/util/error";
 
 describe("user-facing errors", () => {
 	it("explains credential and permission failures with a next step", () => {
-		expect(userErrorMessage("connection", new Error("LIST failed with HTTP 403 (AccessDenied)"))).toBe(
+		expect(userErrorMessage("connection", new R2HttpError("LIST", 403, "denied"))).toBe(
 			"The R2 token does not have permission to use this bucket. Give the token Object Read & Write access to this bucket, then select Test connection again."
 		);
-		expect(userErrorMessage("sync", new Error("GET failed with HTTP 401 (InvalidAccessKeyId)"))).toContain(
+		expect(userErrorMessage("sync", new R2HttpError("GET", 401, "invalid"))).toContain(
 			"Re-enter the Access Key ID and Secret Access Key"
 		);
 	});
 
 	it("explains stale local files and concurrent devices", () => {
-		expect(userErrorMessage("sync", new Error("The reviewed sync plan is stale because this file changed: Note.md"))).toContain(
+		expect(userErrorMessage("sync", new StaleSyncPlanError("Note.md"))).toContain(
 			"A local file changed"
 		);
-		expect(userErrorMessage("sync-commit", new Error("The remote vault changed before this revision could be committed."))).toContain(
+		expect(userErrorMessage("sync-commit", new RemoteHeadChangedError())).toContain(
 			"Another device finished syncing first"
 		);
 	});
@@ -23,26 +29,26 @@ describe("user-facing errors", () => {
 	it("gives safe guidance for unknown failures without exposing technical details", () => {
 		const message = userErrorMessage("sync-after-commit", new TypeError("mysterious internal failure"));
 		expect(message).toBe(
-			"R2 saved this sync, but this device could not finish applying it. Select Sync again; Isomite will resume safely before starting anything new."
+			"The approved revision is in R2, but this device could not finish applying it. Select Sync to resume before starting anything new."
 		);
 		expect(message).not.toContain("TypeError");
 		expect(message).not.toContain("mysterious");
 	});
 
 	it("explains invalid pairing and recovery codes", () => {
-		expect(userErrorMessage("pairing-import", new Error("The Isomite pairing code is invalid."))).toContain(
+		expect(userErrorMessage("pairing-import", new InvalidPairingError())).toContain(
 			"Copy a new code"
 		);
-		expect(userErrorMessage("recovery-import", new Error("Malformed recovery key: expected three base64 parts."))).toContain(
+		expect(userErrorMessage("recovery-import", new InvalidRecoveryKeyError())).toContain(
 			"Copy the complete recovery key"
 		);
-		expect(userErrorMessage("recovery-import", new Error("The encryption passphrase does not match this Isomite bucket."))).toContain(
+		expect(userErrorMessage("recovery-import", new PassphraseMismatchError())).toContain(
 			"recovery key saved from this vault"
 		);
 	});
 
 	it("gives a concrete recovery path for damaged local state", () => {
-		expect(userErrorMessage("sync", new Error("Unsupported Isomite local baseline."))).toBe(
+		expect(userErrorMessage("sync", new CheckpointError())).toBe(
 			"This device's saved sync recovery state is damaged. Do not reset the R2 bucket; make a fresh vault copy, pair it from a working device, and sync there."
 		);
 	});

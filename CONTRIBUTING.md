@@ -6,7 +6,7 @@ Thanks for helping improve Isomite.
 
 - Search existing issues first.
 - Use a copied test vault and a dedicated empty R2 bucket.
-- Never post R2 credentials, encryption passphrases, recovery keys, or plugin `data.json`.
+- Never post R2 credentials, pairing codes, passphrases, recovery keys, plugin `data.json` or local backup ZIPs.
 - Include the Obsidian version, Isomite version, operating system, and clear reproduction steps.
 
 For suspected security vulnerabilities, do not publish sensitive details in a public issue. Use GitHub's private security advisory reporting for this repository.
@@ -27,7 +27,17 @@ npm test
 npm run build
 ```
 
-The production bundle is written to `main.js`.
+The production bundle is written to `main.js`. Pull requests and pushes to `main` run lint, tests and the production build with read-only repository access. Only the release workflow publishes assets or attestations.
+
+## Verify sync changes
+
+Run `npm test -- test/sync-integration.test.ts test/transaction-faults.test.ts test/settings-store.test.ts` for the plugin entry point, interruption matrix and settings recovery. The fixture uses a simulated Obsidian host, in-memory R2 and synthetic credentials. It exercises the real planner, encryption, conditional writes, recovery and checkpoint storage. Modal tests use a simulated DOM. No suite needs a live vault or token.
+
+For changes to recovery, interrupt the sync before and after each durable write. Restart both devices. Check the resulting files, recovery plan and published revision. Sync again and check that the devices agree without another conflict copy. Never fix a failed recovery by dropping an unverified plan. Simulate silent and torn settings writes, stale writers, unavailable progress files, editor saves during apply and incomplete secret persistence. Verify the result after a full app restart as well as a plugin reload.
+
+For performance changes, report file-body reads, metadata calls, cumulative journal bytes and R2 requests separately. Use distinct 4 KiB notes for a first download of 1,000 files and for one edit in 10,000 files. Measure duplicate uploads separately with 1,000 copies of one new template. Measure the first full verification after startup separately from later incremental checks. A reduction in bookkeeping does not establish an end-to-end speedup.
+
+Before release, use disposable vaults and a test bucket on desktop and mobile. Verify secret migration and restart, keyboard and screen-reader review, mixed-case paths, offline resume, low-space backup failure, large attachments and restore-as-copy. Check actual device memory and elapsed time separately from in-memory measurements.
 
 ## Pull requests
 

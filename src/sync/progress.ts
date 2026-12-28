@@ -5,6 +5,16 @@ export interface SyncProgress {
 
 export type SyncProgressCallback = (progress: SyncProgress) => void;
 
+export type SyncPhase = "checking" | "reviewing" | "preparing" | "committing" | "reconciling" | "applying" | "complete";
+
+export function canCancel(phase: SyncPhase): boolean {
+	return phase === "checking" || phase === "reviewing" || phase === "preparing";
+}
+
+export function throwIfCancelled(signal?: AbortSignal): void {
+	if (signal?.aborted) throw new SyncCancelledError();
+}
+
 export class SyncCancelledError extends Error {
 	constructor() {
 		super("Sync cancelled before commit.");

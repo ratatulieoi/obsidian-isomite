@@ -1,3 +1,6 @@
+import { InvalidPairingError } from "../util/failures";
+import { isR2BucketName, parseR2Endpoint } from "../r2/endpoint";
+
 const PAIRING_FORMAT = "isomite-pairing-v3" as const;
 const LEGACY_PAIRING_PREFIX = `${PAIRING_FORMAT}.`;
 const MAX_PAIRING_CODE_LENGTH = 32_768;
@@ -29,7 +32,7 @@ export function createPairingCode(payload: Omit<PairingPayload, "format">): stri
 export function parsePairingCode(code: string): PairingPayload {
 	const normalized = code.trim();
 	if (!normalized || normalized.length > MAX_PAIRING_CODE_LENGTH) {
-		throw new Error("The Isomite pairing code is invalid.");
+		throw new InvalidPairingError("The Isomite pairing code is invalid.");
 	}
 	const encoded = normalized.startsWith(LEGACY_PAIRING_PREFIX)
 		? normalized.slice(LEGACY_PAIRING_PREFIX.length)
@@ -40,7 +43,7 @@ export function parsePairingCode(code: string): PairingPayload {
 			new TextDecoder("utf-8", { fatal: true }).decode(fromBase64Url(encoded))
 		) as unknown;
 	} catch {
-		throw new Error("The Isomite pairing code is invalid.");
+		throw new InvalidPairingError("The Isomite pairing code is invalid.");
 	}
 	assertPayload(value);
 	return value;
@@ -51,18 +54,13 @@ function assertPayload(value: unknown): asserts value is PairingPayload {
 		typeof value.endpoint !== "string" || typeof value.bucket !== "string" ||
 		typeof value.accessKeyId !== "string" || typeof value.secretAccessKey !== "string" ||
 		!isPairingEncryption(value.encryption)) {
-		throw new Error("The Isomite pairing code is invalid.");
+		throw new InvalidPairingError("The Isomite pairing code is invalid.");
 	}
-	if (!/^vault-[A-Za-z0-9_-]{8,127}$/.test(value.vaultId)) throw new Error("The pairing vault ID is invalid.");
-	let endpoint: URL;
-	try {
-		endpoint = new URL(value.endpoint);
-	} catch {
-		throw new Error("The pairing endpoint is invalid.");
-	}
-	if (endpoint.protocol !== "https:" || endpoint.origin !== value.endpoint || !value.bucket.trim() ||
+	if (!/^vault-[A-Za-z0-9_-]{8,127}$/.test(value.vaultId)) throw new InvalidPairingError("The pairing vault ID is invalid.");
+	const endpoint = parseR2Endpoint(value.endpoint);
+	if (!endpoint || endpoint.endpoint !== value.endpoint || !isR2BucketName(value.bucket) ||
 		!value.accessKeyId.trim() || !value.secretAccessKey.trim()) {
-		throw new Error("The pairing destination or credentials are invalid.");
+		throw new InvalidPairingError("The pairing destination or credentials are invalid.");
 	}
 }
 
@@ -82,7 +80,7 @@ function toBase64Url(bytes: Uint8Array): string {
 }
 
 function fromBase64Url(value: string): Uint8Array {
-	if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new Error("invalid base64url");
+	if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new InvalidPairingError("invalid base64url");
 	const base64 = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
 	const binary = atob(base64);
 	return Uint8Array.from(binary, (character) => character.charCodeAt(0));

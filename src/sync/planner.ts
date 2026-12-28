@@ -13,15 +13,7 @@ export interface BuildSyncPlanInput {
 	localFiles: FileState[];
 	remoteFiles: RemoteRevisionFile[];
 	remoteRevisionId: string | null;
-	/**
-	 * Explicitly chosen when an established bucket is paired with a device whose
-	 * local vault already contains files. Matching remote paths replace local
-	 * paths; local-only paths are uploaded after the adoption pass.
-	 */
-	adoptEstablishedRemote?: boolean;
-	/** Explicit lost-history recovery choice: replace established R2 with local. */
-	adoptLocalOverRemote?: boolean;
-	/** Paths removed from scope by newly approved global ignore rules. */
+	/** Excluded paths are not evidence of deletion. */
 	ignoredRemotePaths?: string[];
 }
 
@@ -36,9 +28,8 @@ export function buildSyncPlan(input: BuildSyncPlanInput): SyncPlan {
 	const allPaths = new Set([...base.keys(), ...local.keys(), ...remote.keys(), ...ignoredRemotePaths]);
 	const entries = [...allPaths]
 		.sort(comparePaths)
-		.map((path) => ignoredRemotePaths.has(path) && remote.has(path)
-			? { path, base: base.get(path), local: local.get(path), remote: remote.get(path), action: "deleteRemote" as const, reason: "localDeleted" as const }
-			: classify(path, base.get(path), local.get(path), remote.get(path), mode));
+		.filter((path) => !ignoredRemotePaths.has(path))
+		.map((path) => classify(path, base.get(path), local.get(path), remote.get(path)));
 
 	return {
 		mode,
@@ -50,12 +41,7 @@ export function buildSyncPlan(input: BuildSyncPlanInput): SyncPlan {
 
 function determineMode(input: BuildSyncPlanInput, localCount: number, remoteCount: number): SyncPlanMode {
 	if (input.baseline) return "normal";
-	if (input.adoptEstablishedRemote && input.adoptLocalOverRemote) {
-		throw new Error("Choose only one lost-history recovery direction.");
-	}
-	if (input.adoptLocalOverRemote) return "adoptLocal";
-	if (input.adoptEstablishedRemote) return "adoptRemote";
-	if (remoteCount === 0 && localCount > 0) return "initialUpload";
+	if (input.remoteRevisionId === null && remoteCount === 0 && localCount > 0) return "initialUpload";
 	if (localCount === 0 && remoteCount > 0) return "initialDownload";
 	return "normal";
 }
@@ -64,28 +50,9 @@ function classify(
 	path: string,
 	base: BaselineFileState | undefined,
 	local: FileState | undefined,
-	remote: RemoteRevisionFile | undefined,
-	mode: SyncPlanMode
+	remote: RemoteRevisionFile | undefined
 ): SyncPlanEntry {
 	const state = { path, base, local, remote };
-
-	if (mode === "adoptLocal") {
-		if (local) {
-			return remote && sameContent(local, remote)
-				? { ...state, action: "noop", reason: "alreadyEqual" }
-				: { ...state, action: "upload", reason: remote ? "localChanged" : "localCreated" };
-		}
-		if (remote) return { ...state, action: "deleteRemote", reason: "localDeleted" };
-	}
-
-	if (mode === "adoptRemote") {
-		if (remote) {
-			return local && sameContent(local, remote)
-				? { ...state, action: "noop", reason: "alreadyEqual" }
-				: { ...state, action: "download", reason: "adoptRemote" };
-		}
-		if (local) return { ...state, action: "upload", reason: "localCreated" };
-	}
 
 	if (!base) {
 		if (local && remote) {

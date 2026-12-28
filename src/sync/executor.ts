@@ -1,9 +1,9 @@
 import { DerivedKeys, keyedContentHash } from "../crypto/crypto";
-import { assertLocalPlanStillCurrent } from "./scanner";
+import { assertLocalPlanStillCurrent, StaleSyncPlanError } from "./scanner";
 import { JournalPersistence } from "./journal";
-import { RevisionStore, StoredHead } from "./revision-store";
-import { assertNoPathCollisions } from "./path-guards";
-import { reportProgress, SyncCancelledError, SyncProgressCallback } from "./progress";
+import { RemoteHeadChangedError, RevisionStore, StoredHead } from "./revision-store";
+import { assertSafeTransition, copyPath, foldPath, isPortablePath } from "./path-guards";
+import { reportProgress, SyncPhase, SyncProgressCallback, throwIfCancelled } from "./progress";
 import {
 	FileState,
 	REMOTE_REVISION_FORMAT,
@@ -13,6 +13,8 @@ import {
 	SyncJournal,
 	SyncPlan,
 } from "./types";
+import { transferAll, transferWindows } from "./transfers";
+import { createIgnoreMatcher, sameRules, WIRE_CONFIG } from "./ignore";
 import { SyncVaultAdapter } from "./vault-adapter";
 
 export interface DeleteVsEditDecision {
@@ -24,7 +26,7 @@ export interface PreparedSync {
 	/** Undefined for pull/local-delete-only plans that do not change R2. */
 	revision?: RemoteRevision;
 	journal: SyncJournal;
-	localExpectations: Array<{ path: string; state?: FileState }>;
+	localExpectations: Array<{ path: string; state?: FileState; unchanged?: boolean }>;
 	ignorePatterns: string[];
 }
 
@@ -40,6 +42,9 @@ export interface PrepareSyncInput {
 	remoteIgnorePatterns: string[];
 	remoteHead?: StoredHead;
 	ignorePatterns: string[];
+	excluded?: Set<string>;
+	configDir?: string;
+	pluginDir?: string;
 	decisions?: DeleteVsEditDecision[];
 	now?: Date;
 	revisionId?: string;
@@ -47,217 +52,191 @@ export interface PrepareSyncInput {
 	signal?: AbortSignal;
 }
 
-/**
- * Resolves the reviewed plan into uploaded immutable blobs, a candidate remote
- * revision, and a durable local-apply journal. It does not advance R2 head.
- */
-export async function prepareSync(input: PrepareSyncInput): Promise<PreparedSync> {
-	throwIfCancelled(input.signal);
-	const localExpectations = input.plan.entries.map((entry) => ({ path: entry.path, state: entry.local }));
-	await assertLocalPlanStillCurrent(input.vault, input.keys, localExpectations, input.ignorePatterns);
-	const files = new Map(input.remoteFiles.map((file) => [file.path, { ...file }]));
-	const operations: SyncJournal["operations"] = [];
-	const decisions = new Map((input.decisions ?? []).map((decision) => [decision.path, decision.winner]));
-	const now = input.now ?? new Date();
+/** Allocate before review so the destination on screen is the one we validate and write. */
+export function assignConflictPaths(plan: SyncPlan, deviceId: string, now = new Date()): void {
+	const occupied = new Set(plan.entries.map((entry) => foldPath(entry.path)));
+	const stamp = now.toISOString().replace(/[:.]/g, "-");
+	const device = deviceId.replace(/[^A-Za-z0-9_-]/g, "-");
+	for (const entry of plan.entries) {
+		if (entry.action !== "keepBoth") continue;
+		const { path } = entry;
+		const label = `conflict ${device} ${stamp}`;
+		let n = 1;
+		let copy = entry.conflictCopyPath ?? copyPath(path, label);
+		while (occupied.has(foldPath(copy))) copy = copyPath(path, label, ++n);
+		entry.conflictCopyPath = copy;
+		occupied.add(foldPath(copy));
+	}
+}
 
-	const activeEntries = input.plan.entries.filter((entry) => entry.action !== "noop");
-	let processedEntries = 0;
-	for (const entry of input.plan.entries) {
-		throwIfCancelled(input.signal);
-		switch (entry.action) {
-			case "noop":
-				break;
-			case "upload": {
-				const uploaded = await uploadLocal(input, entry.path, entry.local);
-				files.set(entry.path, uploaded);
-				break;
-			}
-			case "download":
-				if (!entry.remote) throw invalidEntry(entry.path);
-				operations.push(writeOperation(entry.path, entry.remote, entry.local));
-				break;
-			case "deleteLocal":
-				operations.push({ type: "trash", path: entry.path, expectedLocalHash: entry.local?.contentHash });
-				break;
-			case "deleteRemote":
-				files.delete(entry.path);
-				break;
-			case "keepBoth": {
-				if (!entry.local) throw invalidEntry(entry.path);
-				const copyPath = allocateConflictCopyPath(entry.path, input.deviceId, now, files, input.plan);
-				const uploaded = await uploadLocal(input, copyPath, entry.local, entry.path);
-				files.set(copyPath, uploaded);
-				operations.push({ type: "write", path: copyPath, contentHash: uploaded.contentHash });
-				if (entry.remote) operations.push(writeOperation(entry.path, entry.remote, entry.local));
-				break;
-			}
-			case "mergeText": {
-				if (!entry.resolvedContent) throw new Error(`Merge result must be resolved before preparing sync: ${entry.path}`);
-				const result = await input.store.putBlob(entry.resolvedContent);
-				files.set(entry.path, { path: entry.path, contentHash: result.contentHash, size: entry.resolvedContent.byteLength });
-				operations.push({
-					type: "write",
-					path: entry.path,
-					contentHash: result.contentHash,
-					expectedLocalHash: entry.local?.contentHash,
-				});
-				break;
-			}
-			case "chooseDeleteOrEdit": {
-				const winner = decisions.get(entry.path);
-				if (!winner) throw new Error(`Choose deletion or edited content before applying: ${entry.path}`);
-				await applyDeleteVsEditChoice(input, entry.path, winner, entry.local, entry.remote, files, operations);
-				break;
-			}
+/** Upload immutable bytes in bounded batches. Never change the head here. */
+export async function prepareSync(input: PrepareSyncInput): Promise<PreparedSync> {
+	const { plan, vault, keys, ignorePatterns, signal } = input;
+	throwIfCancelled(signal);
+	assertExpectedRemoteHead(input);
+	const now = input.now ?? new Date();
+	assignConflictPaths(plan, input.deviceId, now);
+	const localExpectations: PreparedSync["localExpectations"] = plan.entries.map((entry) => ({
+		path: entry.path, state: entry.local, unchanged: entry.action === "noop",
+	}));
+	const files = new Map(input.remoteFiles.map((file) => [file.path, file]));
+	const observed = new Map(plan.entries.map((entry) => [entry.path, entry.local]));
+	const decisions = new Map(input.decisions?.map(({ path, winner }) => [path, winner]));
+	const operations: SyncJournal["operations"] = [];
+	const uploads: Array<{ file: RemoteRevisionFile; source: string; bytes?: Uint8Array }> = [];
+	const matcher = createIgnoreMatcher(ignorePatterns, input.configDir ?? WIRE_CONFIG, input.pluginDir);
+	for (const entry of plan.entries) {
+		const { path, local, remote, resolvedContent } = entry;
+		let action = entry.action;
+		if (action === "chooseDeleteOrEdit") {
+			const decision = decisions.get(path);
+			if (!decision) throw new Error(`Choose deletion or edited content before applying: ${path}`);
+			action = decision === "delete" ? (local ? "deleteLocal" : "deleteRemote") : (local ? "upload" : "download");
 		}
-		if (entry.action !== "noop") {
-			processedEntries++;
-			reportProgress(
-				input.onProgress,
-				35 + (processedEntries / Math.max(activeEntries.length, 1)) * 40,
-				`Preparing ${processedEntries} of ${activeEntries.length} changes`
-			);
+		if (action === "noop") continue;
+		if (action === "deleteLocal" || action === "deleteRemote") {
+			files.delete(path);
+			if (action === "deleteLocal" && local) operations.push({ type: "trash", path, expectedLocalHash: local.contentHash });
+			continue;
+		}
+		if (action === "upload" || action === "keepBoth" || action === "mergeText") {
+			if (!local) throw invalidEntry(path);
+			const target = action === "keepBoth" ? entry.conflictCopyPath : path;
+			if (!target || (action === "keepBoth" && (files.has(target) || matcher.matches(target)))) throw invalidEntry(path);
+			if (action === "keepBoth") localExpectations.push({ path: target });
+			if (action === "mergeText" && !resolvedContent) throw invalidEntry(path);
+			const bytes = action === "mergeText" ? resolvedContent : undefined;
+			const file = {
+				path: target, size: bytes?.length ?? local.size,
+				contentHash: bytes ? await keyedContentHash(keys.contentHashKey, bytes) : local.contentHash,
+			};
+			files.set(target, file);
+			uploads.push({ file, source: path, bytes });
+			if (action !== "upload") operations.push({
+				type: "write", path: target, contentHash: file.contentHash,
+				expectedLocalHash: action === "mergeText" ? local.contentHash : undefined,
+			});
+		}
+		if (action === "download" || action === "keepBoth") {
+			if (!remote) throw invalidEntry(path);
+			operations.push({ type: "write", path, contentHash: remote.contentHash, expectedLocalHash: local?.contentHash });
 		}
 	}
 
-	assertExpectedRemoteHead(input);
 	const targetFiles = [...files.values()].sort(compareFiles);
-	assertNoPathCollisions(targetFiles);
-	const remoteChanged = !sameRemoteFiles(targetFiles, input.remoteFiles) ||
-		!sameStrings([...input.ignorePatterns].sort(), [...input.remoteIgnorePatterns].sort());
-	const revision: RemoteRevision | undefined = remoteChanged
-		? {
-				format: REMOTE_REVISION_FORMAT,
-				vaultId: input.vaultId,
-				revisionId: input.revisionId ?? randomId("revision"),
-				parentRevisionId: input.remoteHead?.head.revisionId ?? null,
-				generation: (input.remoteHead?.head.generation ?? 0) + 1,
-				createdAt: now.toISOString(),
-				deviceId: input.deviceId,
-				deviceName: input.deviceName,
-				changes: summarizeChanges(input.remoteFiles, targetFiles, input.plan),
-				files: targetFiles,
-				ignorePatterns: [...input.ignorePatterns].sort(),
-			}
-		: undefined;
+	// Carry older nonportable paths forward unchanged, never as local operations.
+	const portable = (file: RemoteRevisionFile) => !input.excluded?.has(file.path) || isPortablePath(file.path);
+	const checked = targetFiles.filter(portable);
+	assertSafeTransition(input.remoteFiles.filter(portable), checked);
+	assertSafeTransition(plan.entries.flatMap(({ local }) => local ? [local] : []), checked);
+	// Reject new, missing or changed paths before any transfers, then repeat at commit.
+	await assertLocalPlanStillCurrent(vault, keys, localExpectations, ignorePatterns, signal, true);
+	const known = new Set(input.remoteFiles.map((file) => `${file.contentHash}:${file.size}`));
+	const unique = uploads.filter(({ file }) => {
+		const key = `${file.contentHash}:${file.size}`;
+		if (known.has(key)) return false;
+		known.add(key);
+		return true;
+	});
+	let completed = 0;
+	for (const window of transferWindows(unique, ({ file }) => file.size)) {
+		await transferAll(window, async ({ file, source, bytes }) => {
+			const body = bytes ?? await vault.readFile(source);
+			if (!bytes && await keyedContentHash(keys.contentHashKey, body) !== file.contentHash) throw new StaleSyncPlanError(source);
+			throwIfCancelled(signal);
+			const stored = await input.store.putBlob(body);
+			if (stored.contentHash !== file.contentHash) throw new Error("An uploaded file failed content verification.");
+			completed++;
+			reportProgress(input.onProgress, 35 + 40 * completed / unique.length, `Uploaded ${completed} of ${unique.length} distinct files`);
+		}, signal);
+	}
+	throwIfCancelled(signal);
+	const remoteChanged = !sameRemoteFiles(targetFiles, input.remoteFiles) || !sameRules(ignorePatterns, input.remoteIgnorePatterns);
+	const revision: RemoteRevision | undefined = remoteChanged ? {
+		format: REMOTE_REVISION_FORMAT,
+		vaultId: input.vaultId,
+		revisionId: input.revisionId ?? randomId("revision"),
+		parentRevisionId: input.remoteHead?.head.revisionId ?? null,
+		generation: (input.remoteHead?.head.generation ?? 0) + 1,
+		createdAt: now.toISOString(),
+		deviceId: input.deviceId,
+		deviceName: input.deviceName,
+		changes: summarizeChanges(input.remoteFiles, targetFiles, plan),
+		files: targetFiles,
+		ignorePatterns: [...ignorePatterns].sort(),
+	} : undefined;
 	const targetRevisionId = revision?.revisionId ?? input.remoteHead?.head.revisionId;
 	const targetGeneration = revision?.generation ?? input.remoteHead?.head.generation;
-	if (!targetRevisionId || targetGeneration === undefined) {
-		throw new Error("A local-only apply requires an existing remote revision.");
-	}
+	if (!targetRevisionId || targetGeneration === undefined) throw new Error("A local-only apply requires an existing remote revision.");
 	const journal: SyncJournal = {
-		format: SYNC_JOURNAL_FORMAT,
-		phase: "prepared",
-		targetVaultId: input.vaultId,
-		targetRevisionId,
-		targetGeneration,
-		targetFiles,
-		operations,
-		createdAt: now.toISOString(),
+		format: SYNC_JOURNAL_FORMAT, phase: "prepared", targetVaultId: input.vaultId, targetRevisionId, targetGeneration,
+		commit: { kind: revision ? "publish" : "pull", previousRevisionId: plan.remoteRevisionId },
+		targetFiles: targetFiles.filter(({ path }) => !input.excluded?.has(path)).map((file) => {
+			const seen = observed.get(file.path);
+			return seen?.contentHash === file.contentHash ? { ...file, mtime: seen.mtime } : file;
+		}),
+		ignorePatterns, operations, createdAt: now.toISOString(),
 	};
-	// Uploading a large plan can take time. Verify every reviewed local path a
-	// second time immediately before allowing the conditional remote commit.
-	throwIfCancelled(input.signal);
-	await assertLocalPlanStillCurrent(input.vault, input.keys, localExpectations, input.ignorePatterns);
-	throwIfCancelled(input.signal);
-	return { revision, journal, localExpectations, ignorePatterns: input.ignorePatterns };
+	return { revision, journal, localExpectations, ignorePatterns };
 }
 
-/** Persists intent, conditionally commits R2, then marks the journal resumable. */
+export interface CommitContext {
+	vault: SyncVaultAdapter;
+	store: RevisionStore;
+	keys: DerivedKeys;
+	checkpoints: JournalPersistence;
+	signal: AbortSignal;
+	assertCurrent: () => void;
+	phase: (phase: SyncPhase) => void;
+	progress: SyncProgressCallback;
+}
+
+/** A timeout or a failed local save is not proof that R2 rejected a conditional write. */
 export async function commitPreparedSync(
-	prepared: PreparedSync,
-	store: RevisionStore,
-	persistence: JournalPersistence,
-	vault: SyncVaultAdapter,
-	keys: DerivedKeys,
-	expectedHead?: StoredHead
-): Promise<StoredHead> {
-	await assertLocalPlanStillCurrent(vault, keys, prepared.localExpectations, prepared.ignorePatterns);
-	await persistence.save(prepared.journal);
+	prepared: PreparedSync, context: CommitContext, expectedHead?: StoredHead
+): Promise<void> {
+	const { vault, keys, signal, store, checkpoints, assertCurrent, phase, progress } = context;
+	let rejectedLocally = false;
+	const verifyLocal = async () => {
+		try {
+			assertCurrent();
+			await assertLocalPlanStillCurrent(vault, keys, prepared.localExpectations, prepared.ignorePatterns, signal);
+			assertCurrent();
+		} catch (error) {
+			rejectedLocally = true;
+			throw error;
+		}
+	};
+	throwIfCancelled(signal);
+	assertCurrent();
+	phase("committing");
+	progress({ percent: 78, stage: "Saving the approved plan and checking R2" });
+	// A pull changes nothing remotely. Publish it as already validated only
+	// after the last local and remote checks. Losing its first cursor can
+	// then never make an interrupted local apply look uncommitted.
+	if (prepared.revision) await checkpoints.save(prepared.journal);
 	try {
-		const head = prepared.revision
-			? await store.commitRevision(prepared.revision, expectedHead)
-			: expectedHead && await store.revalidateHead(expectedHead);
-		if (!head) throw new Error("A local-only apply requires an existing remote head.");
-		prepared.journal.phase = "committed";
-		await persistence.save(prepared.journal);
-		return head;
+		assertCurrent();
+		if (prepared.revision) {
+			await store.commitRevision(prepared.revision, expectedHead, verifyLocal);
+		} else if (expectedHead) {
+			await verifyLocal();
+			await store.revalidateHead(expectedHead);
+			assertCurrent();
+		} else throw new Error("A local-only apply requires an existing remote head.");
 	} catch (error) {
-		await persistence.save(undefined);
+		// The final local guard runs outside the transport. An unreadable path
+		// there cannot turn into permission to apply a stale pull on restart.
+		if (!prepared.revision || rejectedLocally || error instanceof RemoteHeadChangedError || error instanceof StaleSyncPlanError) {
+			if (prepared.revision) await checkpoints.save(undefined);
+			phase("preparing");
+		}
 		throw error;
 	}
-}
-
-async function uploadLocal(
-	input: PrepareSyncInput,
-	targetPath: string,
-	local: FileState | undefined,
-	sourcePath = targetPath
-): Promise<RemoteRevisionFile> {
-	if (!local) throw invalidEntry(targetPath);
-	const existingBlob = input.remoteFiles.find(
-		(file) => file.contentHash === local.contentHash && file.size === local.size
-	);
-	if (existingBlob) {
-		return { path: targetPath, contentHash: existingBlob.contentHash, size: existingBlob.size };
-	}
-	const bytes = await input.vault.readFile(sourcePath);
-	const currentHash = await keyedContentHash(input.keys.contentHashKey, bytes);
-	if (currentHash !== local.contentHash) throw new Error(`The reviewed file changed during upload: ${sourcePath}`);
-	const result = await input.store.putBlob(bytes);
-	return { path: targetPath, contentHash: result.contentHash, size: bytes.byteLength };
-}
-
-async function applyDeleteVsEditChoice(
-	input: PrepareSyncInput,
-	path: string,
-	winner: "delete" | "edit",
-	local: FileState | undefined,
-	remote: RemoteRevisionFile | undefined,
-	files: Map<string, RemoteRevisionFile>,
-	operations: SyncJournal["operations"]
-): Promise<void> {
-	if (winner === "delete") {
-		files.delete(path);
-		if (local) operations.push({ type: "trash", path, expectedLocalHash: local.contentHash });
-		return;
-	}
-	if (local) {
-		files.set(path, await uploadLocal(input, path, local));
-		return;
-	}
-	if (remote) {
-		files.set(path, remote);
-		operations.push(writeOperation(path, remote));
-		return;
-	}
-	throw invalidEntry(path);
-}
-
-function writeOperation(path: string, remote: RemoteRevisionFile, local?: FileState) {
-	return { type: "write" as const, path, contentHash: remote.contentHash, expectedLocalHash: local?.contentHash };
-}
-
-function allocateConflictCopyPath(
-	path: string,
-	deviceId: string,
-	now: Date,
-	remoteFiles: Map<string, RemoteRevisionFile>,
-	plan: SyncPlan
-): string {
-	const occupied = new Set([...remoteFiles.keys(), ...plan.entries.flatMap((entry) => [entry.path, entry.conflictCopyPath ?? ""])]);
-	const slash = path.lastIndexOf("/");
-	const dot = path.lastIndexOf(".");
-	const extensionStart = dot > slash + 1 ? dot : path.length;
-	const stamp = now.toISOString().replace(/[:.]/g, "-");
-	const safeDevice = deviceId.replace(/[^A-Za-z0-9_-]/g, "-");
-	const base = `${path.slice(0, extensionStart)} (conflict ${safeDevice} ${stamp})`;
-	const extension = path.slice(extensionStart);
-	for (let suffix = 1; suffix < 10_000; suffix++) {
-		const candidate = `${base}${suffix === 1 ? "" : ` ${suffix}`}${extension}`;
-		if (!occupied.has(candidate)) return candidate;
-	}
-	throw new Error(`Unable to allocate a conflict copy for ${path}`);
+	throwIfCancelled(signal);
+	phase("applying");
+	prepared.journal.phase = "committed";
+	await checkpoints.save(prepared.journal);
 }
 
 function assertExpectedRemoteHead(input: PrepareSyncInput): void {
@@ -301,14 +280,6 @@ function sameRemoteFiles(left: RemoteRevisionFile[], right: RemoteRevisionFile[]
 		file.contentHash === sortedRight[index].contentHash &&
 		file.size === sortedRight[index].size
 	);
-}
-
-function sameStrings(left: string[], right: string[]): boolean {
-	return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
-function throwIfCancelled(signal: AbortSignal | undefined): void {
-	if (signal?.aborted) throw new SyncCancelledError();
 }
 
 function invalidEntry(path: string): Error {

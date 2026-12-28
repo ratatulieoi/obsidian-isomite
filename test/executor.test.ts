@@ -24,13 +24,13 @@ class MemoryVault implements SyncVaultAdapter {
 	}
 }
 
-function fakeStore(): RevisionStore & { uploads: Uint8Array[] } {
+function fakeStore(hash = "ab".repeat(32)): RevisionStore & { uploads: Uint8Array[] } {
 	const uploads: Uint8Array[] = [];
 	return {
 		uploads,
 		putBlob: async (bytes: Uint8Array) => {
 			uploads.push(bytes);
-			return { contentHash: "ab".repeat(32), objectKey: "blob", uploaded: true };
+			return { contentHash: hash, objectKey: "blob", uploaded: true };
 		},
 	} as unknown as RevisionStore & { uploads: Uint8Array[] };
 }
@@ -53,7 +53,7 @@ describe("prepareSync", () => {
 			remoteRevisionId: null,
 			entries: [{ path: "Note.md", action: "upload", reason: "localCreated", local: state }],
 		};
-		const store = fakeStore();
+		const store = fakeStore(state.contentHash);
 		const progress: number[] = [];
 
 		const prepared = await prepareSync({
@@ -75,7 +75,7 @@ describe("prepareSync", () => {
 		expect(prepared.revision?.generation).toBe(1);
 		expect(prepared.revision?.deviceName).toBe("Test laptop");
 		expect(prepared.revision?.changes).toEqual({ added: 1, updated: 0, deleted: 0, conflicts: 0 });
-		expect(prepared.revision?.files).toEqual([{ path: "Note.md", contentHash: "ab".repeat(32), size: 4 }]);
+		expect(prepared.revision?.files).toEqual([{ path: "Note.md", contentHash: state.contentHash, size: 4 }]);
 		expect(prepared.journal.operations).toEqual([]);
 		expect(store.uploads).toHaveLength(1);
 		expect(progress).toEqual([75]);

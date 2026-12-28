@@ -19,10 +19,14 @@ export const obsidianR2Transport: R2Transport = async (url, init) => {
 		status: response.status,
 		headers: response.headers,
 		body: new Uint8Array(response.arrayBuffer),
-		text: response.text,
+		// Only listings and errors need text. Never decode encrypted blobs.
+		get text() { return response.text; },
 	};
 };
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-	return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+	if (bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+		return bytes.buffer;
+	}
+	return new Uint8Array(bytes).buffer;
 }

@@ -1,4 +1,5 @@
-import { DerivedKeys, decryptString, deriveKeys, encryptString, generateSaltBase64 } from "./crypto";
+import { SetupError, InvalidRemoteDataError } from "../util/failures";
+import { DerivedKeys, decryptString, deriveKeys, encryptString, generateSaltBase64, importRecoveryKey } from "./crypto";
 import { R2Client, R2NotFoundError, R2PreconditionFailedError } from "../r2/r2-client";
 
 const ENCRYPTION_META_KEY = "_isomite/encryption-v1.json";
@@ -11,6 +12,19 @@ interface EncryptionMeta {
 	keyCheck?: string;
 }
 
+interface StoredMeta {
+	value: EncryptionMeta;
+	etag: string;
+}
+
+interface VerifiedSession {
+	client: R2Client;
+	passphrase: string;
+	recoveryKey: string;
+	meta: StoredMeta;
+	keys: DerivedKeys;
+}
+
 export class PassphraseMismatchError extends Error {
 	constructor() {
 		super("The encryption passphrase does not match this Isomite bucket.");
@@ -18,75 +32,99 @@ export class PassphraseMismatchError extends Error {
 	}
 }
 
-export async function initializeOrVerifyEncryption(client: R2Client, passphrase: string): Promise<DerivedKeys> {
-	if (!passphrase) throw new Error("Enter an encryption passphrase.");
-	const meta = await getOrCreateEncryptionMeta(client);
-	const keys = await deriveKeys(passphrase, meta.value.saltBase64);
+/** Retain a single unlock in memory, but check the bucket on every use. */
+export class EncryptionSession {
+	private verified?: VerifiedSession;
+	private generation = 0;
 
-	if (meta.value.keyCheck) {
-		await assertKeyCheck(keys, meta.value.keyCheck);
+	clear(): void {
+		this.verified = undefined;
+		this.generation++;
+	}
+
+	async unlock(client: R2Client, passphrase: string, recoveryKey: string, initialize = false): Promise<DerivedKeys> {
+		const previous = this.verified;
+		this.clear();
+		const generation = this.generation;
+		if (!passphrase && !recoveryKey) throw new SetupError("Enter an encryption passphrase.");
+
+		let meta = await readEncryptionMeta(client);
+		let keys: DerivedKeys;
+		if (meta?.value.keyCheck) {
+			if (previous?.client === client && previous.passphrase === passphrase && previous.recoveryKey === recoveryKey &&
+				previous.meta.etag === meta.etag && previous.meta.value.saltBase64 === meta.value.saltBase64 &&
+				previous.meta.value.keyCheck === meta.value.keyCheck) {
+				keys = previous.keys;
+			} else {
+				keys = recoveryKey ? await importRecoveryKey(recoveryKey) : await deriveKeys(passphrase, meta.value.saltBase64);
+				await assertKeyCheck(keys, meta.value.keyCheck);
+			}
+		} else if (initialize && !recoveryKey) {
+			({ keys, meta } = await initializeEncryption(client, passphrase, meta));
+		} else {
+			throw new SetupError("The bucket does not contain initialized Isomite encryption metadata.");
+		}
+
+		// An unlock that finished after clear() or a newer unlock must not
+		// put the old credentials and keys back into the cache.
+		if (this.generation === generation) this.verified = { client, passphrase, recoveryKey, meta, keys };
 		return keys;
 	}
+}
 
-	const keyCheck = await encryptString(keys.contentKey, KEY_CHECK_PLAINTEXT);
-	const updated: EncryptionMeta = { ...meta.value, keyCheck };
-	try {
-		await client.putObject(ENCRYPTION_META_KEY, encodeMeta(updated), {
-			contentType: "application/json",
-			ifMatch: meta.etag,
-		});
-	} catch (error) {
-		if (!(error instanceof R2PreconditionFailedError)) throw error;
-		const winner = await readEncryptionMeta(client);
-		if (!winner?.value.keyCheck) throw new Error("The bucket encryption metadata changed unexpectedly.");
-		await assertKeyCheck(keys, winner.value.keyCheck);
-	}
-	return keys;
+export async function initializeOrVerifyEncryption(client: R2Client, passphrase: string): Promise<DerivedKeys> {
+	return new EncryptionSession().unlock(client, passphrase, "", true);
 }
 
 export async function verifyPassphrase(client: R2Client, passphrase: string): Promise<DerivedKeys> {
-	if (!passphrase) throw new Error("The pairing code does not contain an encryption passphrase.");
-	const meta = await readEncryptionMeta(client);
-	if (!meta?.value.keyCheck) throw new Error("The bucket does not contain initialized Isomite encryption metadata.");
-	const keys = await deriveKeys(passphrase, meta.value.saltBase64);
-	await assertKeyCheck(keys, meta.value.keyCheck);
-	return keys;
+	if (!passphrase) throw new SetupError("The pairing code does not contain an encryption passphrase.");
+	return new EncryptionSession().unlock(client, passphrase, "");
 }
 
 export async function verifyRecoveryKey(client: R2Client, keys: DerivedKeys): Promise<void> {
 	const meta = await readEncryptionMeta(client);
-	if (!meta?.value.keyCheck) throw new Error("Initialize bucket encryption with a passphrase first.");
+	if (!meta?.value.keyCheck) throw new SetupError("Initialize bucket encryption with a passphrase first.");
 	await assertKeyCheck(keys, meta.value.keyCheck);
 }
 
-async function getOrCreateEncryptionMeta(client: R2Client): Promise<{ value: EncryptionMeta; etag: string }> {
-	const existing = await readEncryptionMeta(client);
-	if (existing) return existing;
-
-	const listing = await client.listObjects();
-	if (listing.objects.length > 0) {
-		throw new Error("Isomite encryption can only be initialized in a dedicated empty bucket.");
+async function initializeEncryption(
+	client: R2Client,
+	passphrase: string,
+	partial?: StoredMeta
+): Promise<{ meta: StoredMeta; keys: DerivedKeys }> {
+	// Older clients wrote the salt first. Only finish that operation in a
+	// bucket containing nothing else. New buckets get one complete object.
+	if (partial) {
+		const listing = await client.listObjects();
+		if (listing.isTruncated || listing.objects.length !== 1 || listing.objects[0].key !== ENCRYPTION_META_KEY) {
+			throw new SetupError("The bucket encryption metadata is incomplete.");
+		}
+	} else if ((await client.testConnection()).objectCount > 0) {
+		throw new SetupError("Isomite encryption can only be initialized in a dedicated empty bucket.");
 	}
 
-	const value: EncryptionMeta = {
-		format: FORMAT,
-		saltBase64: generateSaltBase64(),
-	};
+	const saltBase64 = partial?.value.saltBase64 ?? generateSaltBase64();
+	const keys = await deriveKeys(passphrase, saltBase64);
+	const keyCheck = await encryptString(keys.contentKey, KEY_CHECK_PLAINTEXT);
+	const value: EncryptionMeta = { format: FORMAT, saltBase64, keyCheck };
 	try {
-		const result = await client.putObject(ENCRYPTION_META_KEY, encodeMeta(value), {
+		const { etag } = await client.putObject(ENCRYPTION_META_KEY, encodeMeta(value), {
 			contentType: "application/json",
-			ifNoneMatch: "*",
+			cacheControl: "no-store",
+			...(partial ? { ifMatch: partial.etag } : { ifNoneMatch: "*" as const }),
 		});
-		return { value, etag: result.etag };
+		return { meta: { value, etag }, keys };
 	} catch (error) {
 		if (!(error instanceof R2PreconditionFailedError)) throw error;
 		const winner = await readEncryptionMeta(client);
-		if (winner) return winner;
-		throw new Error("The bucket encryption metadata could not be initialized.");
+		if (!winner?.value.keyCheck) throw new SetupError("The bucket encryption metadata changed unexpectedly.");
+		const winnerKeys = await deriveKeys(passphrase, winner.value.saltBase64);
+		await assertKeyCheck(winnerKeys, winner.value.keyCheck);
+		return { meta: winner, keys: winnerKeys };
 	}
 }
 
-async function readEncryptionMeta(client: R2Client): Promise<{ value: EncryptionMeta; etag: string } | undefined> {
+async function readEncryptionMeta(client: R2Client): Promise<StoredMeta | undefined> {
 	let result;
 	try {
 		result = await client.getObject(ENCRYPTION_META_KEY);
@@ -99,9 +137,9 @@ async function readEncryptionMeta(client: R2Client): Promise<{ value: Encryption
 	try {
 		value = JSON.parse(new TextDecoder().decode(result.body));
 	} catch {
-		throw new Error("The Isomite bucket encryption metadata is not valid JSON.");
+		throw new InvalidRemoteDataError("The Isomite bucket encryption metadata is not valid JSON.");
 	}
-	if (!isEncryptionMeta(value)) throw new Error("The bucket uses an unsupported Isomite encryption format.");
+	if (!isEncryptionMeta(value)) throw new InvalidRemoteDataError("The bucket uses an unsupported Isomite encryption format.");
 	return { value, etag: result.etag };
 }
 
@@ -110,8 +148,8 @@ function isEncryptionMeta(value: unknown): value is EncryptionMeta {
 	const candidate = value as Record<string, unknown>;
 	return (
 		candidate.format === FORMAT &&
-		typeof candidate.saltBase64 === "string" &&
-		(candidate.keyCheck === undefined || typeof candidate.keyCheck === "string")
+		typeof candidate.saltBase64 === "string" && candidate.saltBase64.length > 0 &&
+		(candidate.keyCheck === undefined || (typeof candidate.keyCheck === "string" && candidate.keyCheck.length > 0))
 	);
 }
 

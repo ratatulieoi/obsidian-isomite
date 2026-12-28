@@ -8,6 +8,10 @@ export function mergeText(base: string, local: string, remote: string): TextMerg
 		const baseParts = normalize(base);
 		const localParts = normalize(local);
 		const remoteParts = normalize(remote);
+		// Repeated lines can make diff3 quadratic even below the byte limit.
+		if (baseParts.lines.length * (localParts.lines.length + remoteParts.lines.length) > 4_000_000) {
+			return { status: "conflict" };
+		}
 		const result = diff3Merge(localParts.lines, baseParts.lines, remoteParts.lines, {
 			excludeFalseConflicts: true,
 		});

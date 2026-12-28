@@ -42,17 +42,16 @@ describe("buildSyncPlan", () => {
 		expect(plan.entries[0].action).toBe("download");
 	});
 
-	it("makes an established bucket authoritative during explicit pairing adoption", () => {
+	it("keeps differing local copies when pairing an established bucket", () => {
 		const plan = buildSyncPlan({
 			localFiles: [local("Clash.md", "l"), local("Local only.md", "x")],
 			remoteFiles: [remote("Clash.md", "r")],
 			remoteRevisionId: "revision-12345678",
-			adoptEstablishedRemote: true,
 		});
 
-		expect(plan.mode).toBe("adoptRemote");
+		expect(plan.mode).toBe("normal");
 		expect(plan.entries.map(({ path, action }) => ({ path, action }))).toEqual([
-			{ path: "Clash.md", action: "download" },
+			{ path: "Clash.md", action: "keepBoth" },
 			{ path: "Local only.md", action: "upload" },
 		]);
 	});

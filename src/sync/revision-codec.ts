@@ -1,4 +1,6 @@
+import { InvalidRemoteDataError } from "../util/failures";
 import { decryptBytes, DerivedKeys, encryptBytes, hmacObjectKey } from "../crypto/crypto";
+import { assertMetadataPath } from "./path-guards";
 import { RemoteHead, RemoteRevision, REMOTE_HEAD_FORMAT, REMOTE_REVISION_FORMAT } from "./types";
 
 const REVISION_AAD = new TextEncoder().encode("isomite-revision-v1");
@@ -18,13 +20,13 @@ export function remoteBlobPrefix(): string {
 }
 
 export async function remoteRevisionObjectKey(keys: DerivedKeys, revisionId: string): Promise<string> {
-	if (!isIdentifier(revisionId)) throw new Error("The revision ID is invalid.");
+	if (!isIdentifier(revisionId)) throw new InvalidRemoteDataError("The revision ID is invalid.");
 	const hiddenId = await hmacObjectKey(keys.pathHmacKey, `revision:${revisionId}`);
 	return `${remoteRevisionPrefix()}${hiddenId}`;
 }
 
 export async function remoteBlobObjectKey(keys: DerivedKeys, contentHash: string): Promise<string> {
-	if (!/^[0-9a-f]{64}$/i.test(contentHash)) throw new Error("The content hash is invalid.");
+	if (!/^[0-9a-f]{64}$/i.test(contentHash)) throw new InvalidRemoteDataError("The content hash is invalid.");
 	const hiddenHash = await hmacObjectKey(keys.pathHmacKey, `blob:${contentHash.toLowerCase()}`);
 	return `${remoteBlobPrefix()}${hiddenHash}`;
 }
@@ -55,67 +57,76 @@ function canonicalRevision(revision: RemoteRevision): RemoteRevision {
 	return {
 		...revision,
 		files: revision.files
-			.map((file) => ({ ...file, path: normalizePath(file.path), contentHash: file.contentHash.toLowerCase() }))
+			.map((file) => ({ ...file, contentHash: file.contentHash.toLowerCase() }))
 			.sort((left, right) => comparePaths(left.path, right.path)),
 		ignorePatterns: [...revision.ignorePatterns].sort(comparePaths),
 	};
 }
 
 function assertRevision(value: unknown): asserts value is RemoteRevision {
-	if (!isRecord(value) || value.format !== REMOTE_REVISION_FORMAT) throw new Error("Unsupported Isomite revision format.");
+	if (!isRecord(value) || value.format !== REMOTE_REVISION_FORMAT) throw new InvalidRemoteDataError("Unsupported Isomite revision format.");
 	if (!isIdentifier(value.vaultId) || !isIdentifier(value.revisionId) || !isIdentifier(value.deviceId)) {
-		throw new Error("The encrypted revision identity is invalid.");
+		throw new InvalidRemoteDataError("The encrypted revision identity is invalid.");
 	}
 	if (value.parentRevisionId !== null && !isIdentifier(value.parentRevisionId)) {
-		throw new Error("The encrypted parent revision ID is invalid.");
+		throw new InvalidRemoteDataError("The encrypted parent revision ID is invalid.");
 	}
 	if (!isGeneration(value.generation) || !isIsoDate(value.createdAt)) {
-		throw new Error("The encrypted revision metadata is invalid.");
+		throw new InvalidRemoteDataError("The encrypted revision metadata is invalid.");
 	}
 	if (value.deviceName !== undefined && (typeof value.deviceName !== "string" || !value.deviceName.trim() || value.deviceName.length > 80)) {
-		throw new Error("The encrypted revision device name is invalid.");
+		throw new InvalidRemoteDataError("The encrypted revision device name is invalid.");
 	}
 	if (value.changes !== undefined && !isChangeSummary(value.changes)) {
-		throw new Error("The encrypted revision change summary is invalid.");
+		throw new InvalidRemoteDataError("The encrypted revision change summary is invalid.");
 	}
 	if (!Array.isArray(value.files) || !Array.isArray(value.ignorePatterns)) {
-		throw new Error("The encrypted revision file list is invalid.");
+		throw new InvalidRemoteDataError("The encrypted revision file list is invalid.");
 	}
 
 	const paths = new Set<string>();
 	for (const rawFile of value.files) {
 		if (!isRecord(rawFile) || typeof rawFile.path !== "string" || !rawFile.path) {
-			throw new Error("The encrypted revision contains an invalid path.");
+			throw new InvalidRemoteDataError("The encrypted revision contains an invalid path.");
 		}
-		const path = normalizePath(rawFile.path);
-		if (path !== rawFile.path || paths.has(path)) throw new Error(`The encrypted revision contains a duplicate or non-normalized path: ${path}`);
+		const { path } = rawFile;
+		assertMetadataPath(path);
+		if (paths.has(path)) throw new InvalidRemoteDataError(`The encrypted revision contains a duplicate path: ${path}`);
 		paths.add(path);
-		if (!/^[0-9a-f]{64}$/i.test(String(rawFile.contentHash)) || !isSize(rawFile.size)) {
-			throw new Error(`The encrypted revision contains invalid file metadata: ${path}`);
+		if (typeof rawFile.contentHash !== "string" || !/^[0-9a-f]{64}$/i.test(rawFile.contentHash) || !isSize(rawFile.size)) {
+			throw new InvalidRemoteDataError(`The encrypted revision contains invalid file metadata: ${path}`);
 		}
 	}
 	if (value.ignorePatterns.some((pattern) => typeof pattern !== "string" || !pattern)) {
-		throw new Error("The encrypted revision contains an invalid ignore pattern.");
+		throw new InvalidRemoteDataError("The encrypted revision contains an invalid ignore pattern.");
 	}
 }
 
 function assertHead(value: unknown): asserts value is RemoteHead {
-	if (!isRecord(value) || value.format !== REMOTE_HEAD_FORMAT) throw new Error("Unsupported Isomite head format.");
+	if (!isRecord(value) || value.format !== REMOTE_HEAD_FORMAT) throw new InvalidRemoteDataError("Unsupported Isomite head format.");
 	if (!isIdentifier(value.vaultId) || !isIdentifier(value.revisionId) || !isGeneration(value.generation)) {
-		throw new Error("The encrypted remote head is invalid.");
+		throw new InvalidRemoteDataError("The encrypted remote head is invalid.");
 	}
 	if (value.history === undefined) {
 		value.history = [{ revisionId: value.revisionId, generation: value.generation, createdAt: new Date(0).toISOString() }];
 	}
-	if (!Array.isArray(value.history)) throw new Error("The encrypted remote head history is invalid.");
+	if (!Array.isArray(value.history)) throw new InvalidRemoteDataError("The encrypted remote head history is invalid.");
+	const ids = new Set<string>();
+	let previousGeneration = Infinity;
 	for (const entry of value.history as unknown[]) {
-		if (!isRecord(entry) || !isIdentifier(entry.revisionId) || !isGeneration(entry.generation) || !isIsoDate(entry.createdAt)) {
-			throw new Error("The encrypted remote head history is invalid.");
+		if (!isRecord(entry) || !isIdentifier(entry.revisionId) || !isGeneration(entry.generation) || !isIsoDate(entry.createdAt) ||
+			entry.generation >= previousGeneration || ids.has(entry.revisionId) ||
+			(entry.deviceId !== undefined && !isIdentifier(entry.deviceId)) ||
+			(entry.deviceName !== undefined && (typeof entry.deviceName !== "string" || entry.deviceName.length > 80)) ||
+			(entry.changes !== undefined && !isChangeSummary(entry.changes))) {
+			throw new InvalidRemoteDataError("The encrypted remote head history is invalid.");
 		}
+		previousGeneration = entry.generation;
+		ids.add(entry.revisionId);
 	}
 	const firstHistoryEntry: unknown = value.history[0];
 	if (!isRecord(firstHistoryEntry) || firstHistoryEntry.revisionId !== value.revisionId || firstHistoryEntry.generation !== value.generation) {
-		throw new Error("The encrypted remote head history does not contain its current revision.");
+		throw new InvalidRemoteDataError("The encrypted remote head history does not contain its current revision.");
 	}
 }
 
@@ -127,12 +138,8 @@ function parseJson(bytes: Uint8Array): unknown {
 	try {
 		return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
 	} catch {
-		throw new Error("Encrypted Isomite metadata is invalid JSON.");
+		throw new InvalidRemoteDataError("Encrypted Isomite metadata is invalid JSON.");
 	}
-}
-
-function normalizePath(path: string): string {
-	return path.replace(/\\/g, "/").normalize("NFC").replace(/^\/+/, "");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

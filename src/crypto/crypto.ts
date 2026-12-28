@@ -1,3 +1,4 @@
+import { InvalidRecoveryKeyError, InvalidRemoteDataError } from "../util/failures";
 import { asBufferSource } from "../util/bytes";
 
 const PBKDF2_ITERATIONS = 600_000;
@@ -67,7 +68,7 @@ export async function decryptBytes(
 	blob: Uint8Array,
 	additionalData?: Uint8Array
 ): Promise<Uint8Array> {
-	if (blob.byteLength < GCM_NONCE_BYTES + 16) throw new Error("Encrypted data is truncated.");
+	if (blob.byteLength < GCM_NONCE_BYTES + 16) throw new InvalidRemoteDataError("Encrypted data is truncated.");
 	const nonce = blob.slice(0, GCM_NONCE_BYTES);
 	const ciphertext = blob.slice(GCM_NONCE_BYTES);
 	const algorithm: AesGcmParams = { name: "AES-GCM", iv: asBufferSource(nonce) };
@@ -148,11 +149,11 @@ export async function exportRecoveryKey(keys: DerivedKeys): Promise<string> {
 export async function importRecoveryKey(value: string): Promise<DerivedKeys> {
 	const parts = value.trim().split(".");
 	if (parts.length !== 3 || parts.some((part) => !part)) {
-		throw new Error("Malformed recovery key: expected three base64 parts.");
+		throw new InvalidRecoveryKeyError("Malformed recovery key: expected three base64 parts.");
 	}
 	const [contentBytes, pathBytes, hashBytes] = parts.map(fromBase64);
 	if (contentBytes.byteLength !== 32 || pathBytes.byteLength !== 32 || hashBytes.byteLength !== 32) {
-		throw new Error("Malformed recovery key: every key must be 32 bytes.");
+		throw new InvalidRecoveryKeyError("Malformed recovery key: every key must be 32 bytes.");
 	}
 
 	const contentKey = await crypto.subtle.importKey(
@@ -235,6 +236,6 @@ function fromBase64(value: string): Uint8Array {
 		for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
 		return bytes;
 	} catch {
-		throw new Error("Malformed base64 key material.");
+		throw new InvalidRecoveryKeyError("Malformed base64 key material.");
 	}
 }
