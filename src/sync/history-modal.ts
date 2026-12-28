@@ -7,7 +7,7 @@ import {
 } from "./history";
 import { restoredFilename } from "./path-guards";
 import { HISTORY_MIN_REVISIONS, HISTORY_RETENTION_DAYS } from "./retention";
-import { bytes } from "./review-plan";
+import { bytes, pathCount } from "./review-plan";
 import { textChanges } from "./review-preview";
 import type { RevisionStore } from "./revision-store";
 import type { RemoteHead, RemoteHeadHistoryEntry, RemoteRevision, RemoteRevisionFile, RevisionChangeSummary } from "./types";
@@ -24,6 +24,7 @@ export class SyncHistoryModal extends Modal {
 	private readonly controller = new AbortController();
 	private controls!: HTMLFieldSetElement;
 	private status!: HTMLElement;
+	private detailPanel!: HTMLElement;
 
 	constructor(
 		app: App,
@@ -37,24 +38,30 @@ export class SyncHistoryModal extends Modal {
 
 	onOpen(): void {
 		this.titleEl.setText("Sync history");
-		this.status = this.contentEl.createEl("p", { attr: { role: "status", tabindex: -1 } });
-		this.controls = this.contentEl.createEl("fieldset");
+		const dialog = this.contentEl.createDiv({ cls: "isomite-dialog" });
+		this.status = dialog.createEl("p", { cls: "isomite-status", attr: { role: "status", tabindex: -1 } });
+		this.controls = dialog.createEl("fieldset", { attr: { "aria-label": "Sync history" } });
+		this.detailPanel = this.controls.createDiv();
+		this.detailPanel.hidden = true;
 		const index = this.controls.createDiv();
-		this.storage(index);
-		const form = index.createEl("form");
-		const search = form.createEl("label", { text: "Search history " }).createEl("input", {
-			type: "search", placeholder: "Revision, YYYY-MM-DD or device",
+		const form = index.createEl("form", { cls: "isomite-toolbar" });
+		const search = form.createEl("input", {
+			type: "search", placeholder: "Revision, date, device or file", attr: { "aria-label": "Search history" },
 		});
 		form.createEl("button", { type: "submit", text: "Search index" });
 		const deep = button(form, "Search files and devices", () => show(search.value, 0, true));
 		deep.disabled = true;
 		search.addEventListener("input", () => { deep.disabled = !search.value.trim(); });
-		form.createEl("p", { text: `File and device search checks up to ${HISTORY_PAGE_SIZE} revisions per page, including older syncs without summaries. It downloads file lists, not file contents.` });
+		form.createEl("p", {
+			cls: "isomite-meta",
+			text: `Index: revision, date (YYYY-MM-DD) or device. File search reads lists from R2, not file contents (${HISTORY_PAGE_SIZE} revisions per page).`,
+		});
 		form.addEventListener("submit", (event) => {
 			event.preventDefault();
 			show(search.value, 0, false);
 		});
 		const list = index.createDiv({ cls: "isomite-sync-history" });
+		this.storage(index);
 		const show = (query: string, page: number, scan: boolean, focus = true) => {
 			void this.run("Loading history…", async (signal) => {
 				const { hits, pages } = await this.history.page(query, page, scan, signal);
@@ -62,13 +69,21 @@ export class SyncHistoryModal extends Modal {
 				list.empty();
 				const scope = scan ? "Files and devices" : "Index";
 				const label = query.trim() ? `${scope} results for "${query.trim()}"` : "Recent revisions";
-				const heading = list.createEl("p", { text: `${label} · Page ${page + 1} of ${pages || 1}`, attr: { tabindex: -1 } });
+				const heading = list.createEl("p", { cls: "isomite-meta", text: label, attr: { tabindex: -1 } });
+				if (pages > 1) heading.createSpan({ text: ` · Page ${page + 1} of ${pages}` });
 				if (!hits.length) list.createEl("p", { text: scan ? "No matches on this page." : "No matching revisions." });
 				for (const { entry, match, count } of hits) {
 					const item = list.createDiv({ cls: "isomite-sync-history-item" });
-					item.createEl("h3", { text: revisionLabel(entry) });
-					item.createEl("p", { text: formatChanges(entry.changes) });
-					if (match) item.createEl("code", { text: `${match}${count && count > 1 ? ` and ${count - 1} more` : ""}` });
+					const info = item.createDiv();
+					const title = info.createEl("h3", { text: `Revision ${entry.generation}` });
+					const device = entry.deviceName ?? entry.deviceId;
+					if (device) title.createSpan({ cls: "isomite-meta", text: ` · ${device}` });
+					info.createEl("p", { cls: "isomite-meta", text: revisionDate(entry) });
+					renderChanges(info, entry.changes);
+					if (match) {
+						info.createEl("code", { text: match });
+						if (count && count > 1) info.createSpan({ cls: "isomite-meta", text: ` and ${count - 1} more` });
+					}
 					const open = button(item, "View files and changes", () => this.details(index, open, entry, match ? query : ""));
 					open.setAttr("aria-label", `View files and changes for revision ${entry.generation}`);
 				}
@@ -89,12 +104,14 @@ export class SyncHistoryModal extends Modal {
 		const { signal } = this.controller;
 		if (signal.aborted || this.controls.disabled) return;
 		this.controls.disabled = true;
+		this.status.removeAttribute("data-tone");
 		this.status.setText(message);
 		try {
 			await action(signal);
 			if (!signal.aborted) this.status.setText("");
 		} catch (error) {
 			if (!signal.aborted) {
+				this.status.setAttr("data-tone", "error");
 				this.status.setText(userErrorMessage("history", error));
 				this.status.focus();
 			}
@@ -104,34 +121,41 @@ export class SyncHistoryModal extends Modal {
 	}
 
 	private storage(index: HTMLElement): void {
-		const panel = index.createEl("details");
-		panel.createEl("summary", { text: `${this.head.history.length} revisions in history · Retention and storage` });
-		panel.createEl("p", { text: `The history index keeps the latest ${HISTORY_MIN_REVISIONS} revisions and all revisions from the last ${HISTORY_RETENTION_DAYS} days. Removing an entry from this index does not delete data from R2.` });
-		panel.createEl("p", { text: "To limit future uploads, exclude large files you don't need to sync. Don't delete older R2 objects. Other devices or interrupted syncs may still need them." });
+		const panel = index.createEl("details", { cls: "isomite-storage" });
+		const count = this.head.history.length;
+		panel.createEl("summary", { text: `Retention and storage · ${count === 1 ? "1 revision" : `${count} revisions`}` });
+		panel.createEl("p", { text: `History keeps the latest ${HISTORY_MIN_REVISIONS} revisions and all revisions from the past ${HISTORY_RETENTION_DAYS} days. Older data can stay in R2.` });
+		panel.createEl("p", { text: "Don't delete older R2 objects. Other devices or interrupted syncs may still need them." });
 		button(panel, "Estimate bucket storage", () => {
 			void this.run("Listing bucket objects…", async (signal) => {
 				result.empty();
 				const { total, revisions, blobs, other } = await estimateStorage(this.store, signal);
 				if (signal.aborted) return;
-				result.createEl("p", { text: `R2 stores about ${bytes(total.bytes)} in ${total.objects} objects. This read-only estimate includes objects outside the history index.` });
-				result.createEl("p", { text: `Revision objects: ${revisions.objects} (${bytes(revisions.bytes)}) · File contents: ${blobs.objects} (${bytes(blobs.bytes)}) · Other objects: ${other.objects} (${bytes(other.bytes)})` });
+				const facts = result.createEl("dl", { cls: "isomite-facts" });
+				for (const [label, group] of [["Total", total], ["Revisions", revisions], ["File contents", blobs], ["Other", other]] as const) {
+					facts.createEl("dt", { text: label });
+					facts.createEl("dd", { text: `${bytes(group.bytes)} · ${group.objects === 1 ? "1 object" : `${group.objects} objects`}` });
+				}
+				result.createEl("p", { cls: "isomite-meta", text: "Includes objects outside the history index." });
 			});
 		});
 		const result = panel.createDiv({ attr: { role: "status" } });
 	}
 
 	private details(index: HTMLElement, open: HTMLButtonElement, entry: RemoteHeadHistoryEntry, query: string): void {
-		const panel = this.controls.createDiv();
+		const panel = this.detailPanel;
 		index.hidden = true;
+		panel.hidden = false;
 		button(panel, "Back to history", () => {
-			panel.remove();
+			panel.empty();
+			panel.hidden = true;
 			index.hidden = false;
 			this.status.setText("");
 			open.focus();
 		});
-		panel.createEl("h3", { text: revisionLabel(entry) });
-		const form = panel.createEl("form");
-		const number = form.createEl("label", { text: "Compare with revision " }).createEl("input", {
+		const form = panel.createEl("form", { cls: "isomite-toolbar" });
+		form.hidden = this.head.history.length < 2;
+		const number = form.createEl("label", { text: `Compare revision ${entry.generation} with` }).createEl("input", {
 			type: "number", placeholder: "Previous revision", attr: { min: 1, max: this.head.generation, step: 1 },
 		});
 		form.createEl("button", { type: "submit", text: "Compare" });
@@ -149,12 +173,17 @@ export class SyncHistoryModal extends Modal {
 				const { before, after, files } = await this.history.compare(entry, other, signal);
 				if (signal.aborted) return;
 				result.empty();
-				if (before) result.createEl("p", { text: `Before: ${revisionLabel(before)}` });
-				result.createEl("p", { text: `${before ? "After: " : ""}${revisionLabel(after)} · ${after.files.length} files` });
+				const facts = result.createEl("dl", { cls: "isomite-facts" });
+				if (before) {
+					facts.createEl("dt", { text: "Before" });
+					facts.createEl("dd", { text: revisionLabel(before) });
+				}
+				facts.createEl("dt", { text: before ? "After" : "Selected" });
+				facts.createEl("dd", { text: revisionLabel(after) });
 				if (!isDirectChange(after, before)) {
-					result.createEl("p", { text: before
-						? "These revisions are not consecutive. The comparison shows net changes, not who made each edit."
-						: "The previous revision is not in this history. You can still preview and restore files from this revision." });
+					result.createEl("p", { cls: "isomite-note", text: before
+						? "These revisions aren't consecutive. Only the net changes are shown, not who made them."
+						: "The previous revision isn't in history. You can still preview and restore these files." });
 				}
 				this.files(result, files, before, after, query);
 			});
@@ -163,28 +192,33 @@ export class SyncHistoryModal extends Modal {
 	}
 
 	private files(panel: HTMLElement, files: HistoryFile[], before: RemoteRevision | undefined, after: RemoteRevision, query: string): void {
-		const search = panel.createEl("label", { text: "Search paths " }).createEl("input", { type: "search", value: query });
-		const label = panel.createEl("label");
+		const toolbar = panel.createDiv({ cls: "isomite-toolbar" });
+		const search = toolbar.createEl("input", {
+			type: "search", placeholder: "Search files and folders", value: query, attr: { "aria-label": "Search paths" },
+		});
+		const label = toolbar.createEl("label");
 		const changed = label.createEl("input", { type: "checkbox" });
 		label.createSpan({ text: "Changes only" });
 		label.hidden = !before;
 		changed.checked = !!before && !query && files.some((file) => file.change !== "Unchanged");
-		const status = panel.createEl("p", { attr: { role: "status", tabindex: -1 } });
-		const list = panel.createDiv();
+		const status = toolbar.createSpan({ cls: "isomite-meta", attr: { role: "status", tabindex: -1 } });
+		const list = panel.createDiv({ cls: "isomite-files" });
 		const render = (page: number) => {
 			const term = search.value.trim().normalize("NFC").toLowerCase();
 			const matches = files.filter((file) => (!changed.checked || file.change !== "Unchanged") && file.path.toLowerCase().includes(term));
 			const start = page * FILE_PAGE_SIZE;
 			const end = Math.min(start + FILE_PAGE_SIZE, matches.length);
-			status.setText(matches.length ? `Paths ${start + 1} to ${end} of ${matches.length}` : "No matching paths.");
+			status.setText(pathCount(start, end, matches.length));
 			list.empty();
 			for (const file of matches.slice(start, end)) {
 				const item = list.createEl("details");
-				const heading = item.createEl("summary", { text: `${file.change}${file.by ? ` by ${file.by}` : ""} · ` });
+				const heading = item.createEl("summary").createSpan({ cls: "isomite-file-heading" });
 				heading.createEl("code", { text: file.path });
-				if (before && file.before && file.change !== "Unchanged") this.version(item, file.before, before);
-				if (file.after) this.version(item, file.after, after);
-				if (file.change === "Updated" && file.before && file.after) this.preview(item, file.after, file.before);
+				heading.createSpan({ text: `${file.change}${file.by ? ` by ${file.by}` : ""}`, attr: { "data-tone": file.change.toLowerCase() } });
+				const body = item.createDiv({ cls: "isomite-file-body" });
+				if (before && file.before && file.change !== "Unchanged") this.version(body, file.before, before);
+				if (file.after) this.version(body, file.after, after);
+				if (file.change === "Updated" && file.before && file.after) this.preview(body, file.after, file.before);
 			}
 			pager(list, page, Math.ceil(matches.length / FILE_PAGE_SIZE), (next) => { render(next); status.focus(); });
 		};
@@ -195,26 +229,26 @@ export class SyncHistoryModal extends Modal {
 	}
 
 	private version(item: HTMLElement, file: RemoteRevisionFile, revision: RemoteRevision): void {
-		const row = item.createDiv();
+		const row = item.createDiv({ cls: "isomite-version", attr: { role: "group", "aria-label": `Revision ${revision.generation} of ${file.path}` } });
 		row.createEl("p", { text: `Revision ${revision.generation} · ${bytes(file.size)}` });
 		this.preview(row, file);
 		const restore = button(row, "Restore as a copy", () => {
 			confirm.empty();
 			restore.disabled = true;
 			const name = restoredFilename(file.path);
-			confirm.createEl("p", {
-				text: `Copy ${file.path} from revision ${revision.generation} to the Restored folder? Isomite creates a unique name based on ${name}. The original and R2 stay unchanged. The copy may upload on your next sync.`,
-			});
-			const cancel = button(confirm, "Cancel", () => {
+			confirm.createEl("strong", { text: `Copy ${file.path} from revision ${revision.generation} to the Restored folder?` });
+			confirm.createEl("p", { text: `The copy gets a unique name based on ${name}. The original and R2 stay unchanged. The copy may upload on your next sync.` });
+			const actions = confirm.createDiv({ cls: "modal-button-container" });
+			const cancel = button(actions, "Cancel", () => {
 				confirm.empty();
 				restore.disabled = false;
 				restore.focus();
 			});
-			button(confirm, "Confirm restore", () => this.restoreCopy(confirm, file, restore));
+			button(actions, "Confirm restore", () => this.restoreCopy(confirm, file, restore), "mod-cta");
 			cancel.focus();
 		});
 		restore.setAttr("aria-label", `Restore ${file.path} from revision ${revision.generation} as a copy`);
-		const confirm = row.createDiv();
+		const confirm = row.createDiv({ cls: "isomite-restore" });
 	}
 
 	private restoreCopy(confirm: HTMLElement, file: RemoteRevisionFile, restore: HTMLButtonElement): void {
@@ -233,13 +267,13 @@ export class SyncHistoryModal extends Modal {
 			if (signal.aborted) return;
 			confirm.empty();
 			restore.disabled = false;
-			confirm.createEl("p", { text: `Restored to ${path}`, attr: { role: "status", tabindex: -1 } }).focus();
+			confirm.createEl("p", { text: `Restored to ${path}`, attr: { role: "status", tabindex: -1, "data-tone": "added" } }).focus();
 		});
 	}
 
 	private preview(panel: HTMLElement, file: RemoteRevisionFile, older?: RemoteRevisionFile): void {
 		if (file.size > HISTORY_PREVIEW_BYTES || (older && older.size > HISTORY_PREVIEW_BYTES)) {
-			if (!older) panel.createEl("p", { text: "Text previews are limited to 1 MiB." });
+			if (!older) panel.createEl("p", { cls: "isomite-meta", text: "Text previews are limited to 1 MiB." });
 			return;
 		}
 		const label = older ? "Compare text" : "Preview text";
@@ -268,39 +302,42 @@ export class SyncHistoryModal extends Modal {
 			});
 		});
 		toggle.setAttr("aria-expanded", "false");
-		const output = panel.createDiv({ attr: { role: "status" } });
+		const output = panel.createDiv({ cls: "isomite-preview", attr: { role: "status" } });
 	}
 }
 
-function button(container: HTMLElement, text: string, click: () => void) {
-	const control = container.createEl("button", { type: "button", text });
+function button(container: HTMLElement, text: string, click: () => void, cls?: string) {
+	const control = container.createEl("button", { type: "button", text, cls });
 	control.addEventListener("click", click);
 	return control;
 }
 
 function pager(container: HTMLElement, page: number, pages: number, show: (page: number) => void) {
 	if (pages <= 1) return;
-	const controls = container.createDiv();
+	const controls = container.createDiv({ cls: "isomite-pager" });
 	button(controls, "Previous page", () => show(page - 1)).disabled = page === 0;
 	button(controls, "Next page", () => show(page + 1)).disabled = page + 1 >= pages;
 }
 
-function revisionLabel(entry: RemoteHeadHistoryEntry): string {
-	const device = entry.deviceName ?? entry.deviceId;
-	const date = Date.parse(entry.createdAt) ? new Date(entry.createdAt).toLocaleString() : "Date unavailable";
-	return `Revision ${entry.generation} · ${date}${device ? ` · ${device}` : ""}`;
+function revisionDate(entry: RemoteHeadHistoryEntry): string {
+	// Older heads use the Unix epoch when the revision date is missing.
+	return Date.parse(entry.createdAt) ? new Date(entry.createdAt).toLocaleString() : "Date unavailable";
 }
 
-function formatChanges(changes: RevisionChangeSummary | undefined): string {
-	if (!changes) return "No summary for this older sync. Open it to see the files.";
-	const parts = [
-		[changes.added, "added"],
-		[changes.updated, "updated"],
-		[changes.deleted, "deleted"],
-		[changes.conflicts, "conflict"],
-	] as const;
-	const visible = parts
-		.filter(([count]) => count > 0)
-		.map(([count, label]) => `${count} ${label}${label === "conflict" && count !== 1 ? "s" : ""}`);
-	return visible.length ? visible.join(" · ") : "No file changes";
+function revisionLabel(entry: RemoteRevision): string {
+	const device = entry.deviceName ?? entry.deviceId;
+	const files = entry.files.length === 1 ? "1 file" : `${entry.files.length} files`;
+	return `Revision ${entry.generation} · ${revisionDate(entry)} · ${device} · ${files}`;
+}
+
+function renderChanges(container: HTMLElement, changes?: RevisionChangeSummary): void {
+	if (!changes) return;
+	const counts = container.createDiv({ cls: "isomite-activity" });
+	for (const label of ["added", "updated", "deleted", "conflicts"] as const) {
+		const count = changes[label];
+		if (!count) continue;
+		const name = label === "conflicts" && count === 1 ? "conflict" : label;
+		counts.createSpan({ text: `${count} ${name}`, attr: { "data-tone": label } });
+	}
+	if (!counts.hasChildNodes()) counts.setText("No file changes");
 }

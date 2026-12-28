@@ -223,7 +223,7 @@ export class ObsidianSyncVaultAdapter implements SyncVaultAdapter {
 			output.push(...await transferAll(batch, async (path) => fileMetadata(path, await adapter.stat(path)), signal));
 		}
 		for (const child of listing.folders) {
-			if (matcher.skipsFolder(child)) continue;
+			if (matcher.skipsFolder(child, !!options.excluded)) continue;
 			if (!isPortablePath(child)) {
 				options.skipped?.add(child);
 				continue;

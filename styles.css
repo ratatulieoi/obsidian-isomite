@@ -1,0 +1,601 @@
+/* Obsidian settings. Size controls against the settings pane, not the vault window. */
+.isomite-settings {
+	container: isomite-pane / inline-size;
+}
+
+.isomite-settings :is(.setting-item-info, .setting-item-control),
+.isomite-toast-body {
+	min-inline-size: 0;
+	overflow-wrap: anywhere;
+}
+
+.isomite-settings .setting-item-control {
+	gap: var(--size-4-2);
+}
+
+.isomite-settings .setting-item:not(.isomite-picker, .isomite-field) .setting-item-control:has(button) {
+	flex-shrink: 0;
+	max-inline-size: 100%;
+}
+
+.isomite-settings .setting-item:not(.isomite-picker) button {
+	flex-shrink: 0;
+	overflow-wrap: normal;
+}
+
+.isomite-settings .setting-item:not(.isomite-picker) .setting-item-description {
+	line-height: 1.45;
+}
+
+.isomite-settings :is(button, input[type="text"], input[type="password"], select) {
+	max-inline-size: 100%;
+}
+
+.isomite-settings button {
+	white-space: normal;
+	block-size: auto;
+	min-block-size: var(--input-height);
+}
+
+.isomite-settings :is(button, select, input, [role="switch"]):focus-visible,
+.isomite-toast button:focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: 2px;
+}
+
+.isomite-settings .isomite-field .setting-item-control {
+	flex: 0 0 51%;
+}
+
+.isomite-field .setting-item-control input {
+	inline-size: 100%;
+}
+
+.isomite-settings .isomite-picker .setting-item-info {
+	display: none;
+}
+
+.isomite-settings .isomite-picker .setting-item-control {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	inline-size: 100%;
+	align-items: stretch;
+}
+
+.isomite-picker .setting-item-control button {
+	display: grid;
+	align-content: start;
+	justify-items: start;
+	justify-content: stretch;
+	gap: var(--size-4-1);
+	padding: var(--size-4-3);
+	text-align: start;
+	line-height: var(--line-height-tight);
+	border-radius: var(--radius-m);
+	background: var(--background-primary);
+	box-shadow: none;
+	border: 1px solid var(--background-modifier-border);
+	color: var(--text-normal);
+}
+
+.isomite-picker .setting-item-control button:hover {
+	background: var(--background-modifier-hover);
+}
+
+.isomite-picker button[aria-pressed="true"] {
+	border-color: var(--interactive-accent);
+	background: color-mix(in srgb, var(--interactive-accent) 10%, var(--background-primary));
+	box-shadow: inset 0 0 0 1px var(--interactive-accent);
+}
+
+.isomite-picker button > :first-child,
+.isomite-lock {
+	display: flex;
+	color: var(--text-muted);
+}
+
+.isomite-picker button[aria-pressed="true"] > :first-child {
+	color: var(--text-accent);
+}
+
+.isomite-picker button strong {
+	font-size: var(--font-ui-medium);
+	font-weight: var(--font-semibold);
+}
+
+.isomite-picker button span:last-child {
+	font-size: var(--font-ui-small);
+	color: var(--text-muted);
+}
+
+.isomite-settings .isomite-overview {
+	gap: var(--size-4-3);
+	flex-wrap: wrap;
+}
+
+.isomite-settings .isomite-overview .setting-item-info {
+	flex: 1 1 12rem;
+	margin: 0;
+}
+
+.isomite-overview .setting-item-name {
+	font-size: var(--font-ui-large);
+	font-weight: var(--font-semibold);
+}
+
+.isomite-status-detail {
+	margin-block-start: var(--size-4-1);
+	color: var(--text-normal);
+}
+
+.isomite-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex-shrink: 0;
+	border-radius: var(--radius-m);
+	color: var(--isomite-tint, var(--text-accent));
+	background: color-mix(in srgb, currentColor 12%, transparent);
+	padding: var(--size-4-2);
+}
+
+.isomite-overview[data-tone="success"], .isomite-toast.isomite-success { --isomite-tint: var(--color-green); }
+.isomite-overview[data-tone="warning"], .isomite-toast.isomite-warning { --isomite-tint: var(--color-orange); }
+.isomite-overview[data-tone="error"], .isomite-toast.isomite-error { --isomite-tint: var(--color-red); }
+
+.isomite-settings .isomite-warning .setting-item-name,
+.isomite-hint .setting-item-name {
+	font-weight: var(--font-semibold);
+}
+
+.isomite-settings .isomite-warning .setting-item-name::before {
+	content: "";
+	display: inline-block;
+	inline-size: .55em;
+	block-size: .55em;
+	border-radius: 50%;
+	background: var(--color-orange);
+	margin-inline-end: .5em;
+	vertical-align: .1em;
+}
+
+.isomite-settings :is(.isomite-secret, .isomite-rule-editor, .isomite-bulk) {
+	flex-direction: column;
+	align-items: stretch;
+	gap: var(--size-4-2);
+}
+
+.isomite-secret input {
+	flex: 1;
+	min-inline-size: 0;
+}
+
+.isomite-bulk .setting-item-info { display: none; }
+.isomite-bulk .setting-item-control { display: block; text-align: start; }
+.isomite-bulk p { color: var(--text-muted); font-size: var(--font-ui-small); margin-block-end: 0; }
+.isomite-bulk summary { cursor: pointer; font-weight: var(--font-medium); }
+.isomite-bulk textarea {
+	margin-block: var(--size-4-2);
+	width: 100%;
+	min-height: 8em;
+	resize: vertical;
+	font-family: var(--font-monospace);
+}
+.isomite-bulk button { margin-inline-end: var(--size-4-2); }
+
+.isomite-rule-editor form {
+	display: grid;
+	grid-template-columns: max-content minmax(0, 1fr) max-content;
+	inline-size: 100%;
+	gap: var(--size-4-2);
+	margin: 0;
+}
+
+.isomite-rule-editor form select { inline-size: auto; }
+.isomite-rule-editor form input { inline-size: 100%; }
+.isomite-rule-editor form button { white-space: nowrap; }
+
+.isomite-custom .isomite-custom-rule .setting-item-name {
+	display: flex;
+	gap: var(--size-4-2);
+	align-items: center;
+	unicode-bidi: isolate;
+}
+
+.isomite-custom-rule .setting-item-name span {
+	color: var(--text-muted);
+	display: flex;
+}
+
+.isomite-custom-rule .setting-item-description { margin-inline-start: calc(var(--icon-size, 16px) + var(--size-4-2)); }
+
+@container isomite-pane (max-width: 30rem) {
+	.isomite-settings .isomite-overview .setting-item-info {
+		flex: none;
+	}
+
+	.isomite-settings .isomite-custom-rule.setting-item {
+		flex-direction: row;
+		align-items: center;
+	}
+
+	.isomite-settings .isomite-custom-rule .setting-item-control {
+		inline-size: auto;
+		flex: 0 0 auto;
+	}
+
+	.isomite-settings .isomite-picker .setting-item-control {
+		grid-template-columns: 1fr;
+	}
+
+	.isomite-picker .setting-item-control button {
+		grid-template-columns: auto 1fr;
+		column-gap: var(--size-4-3);
+		padding: var(--size-4-2) var(--size-4-3);
+	}
+
+	.isomite-picker button > :first-child {
+		grid-row: span 2;
+		align-self: center;
+	}
+
+	.isomite-settings .setting-item:has(input[type="text"], input[type="password"], button:not(.clickable-icon)):not(.isomite-overview, .isomite-custom-rule) {
+		flex-direction: column;
+		align-items: stretch;
+		gap: var(--size-4-2);
+	}
+
+	.isomite-settings :is(.setting-item-control, .setting-item-info) {
+		max-inline-size: 100%;
+	}
+
+	.isomite-settings :is(.isomite-field, .isomite-overview) .setting-item-control,
+	.isomite-settings input:is([type="text"], [type="password"]) {
+		inline-size: 100%;
+	}
+
+	.isomite-settings .setting-item-control {
+		flex-wrap: wrap;
+	}
+
+	.isomite-settings .setting-item-control button {
+		min-block-size: 2.4rem;
+	}
+
+	.isomite-rule-editor form {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto;
+	}
+
+	.isomite-rule-editor select {
+		grid-column: 1 / -1;
+		inline-size: 100%;
+	}
+}
+
+/* Keep Obsidian's native notice placement, contrast and dismissal. */
+.isomite-toast {
+	display: flex;
+	align-items: start;
+	gap: var(--size-4-2);
+	white-space: normal;
+	line-height: 1.4;
+	font-family: var(--font-interface);
+	font-size: var(--font-ui-small);
+	--isomite-tint: currentColor;
+}
+
+.isomite-toast .isomite-icon {
+	padding: var(--size-4-1);
+	--icon-size: 16px;
+}
+
+.isomite-toast-body { flex: 1; }
+.isomite-toast-heading, .isomite-progress {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--size-4-3);
+}
+
+.isomite-toast-heading strong {
+	font-size: var(--font-ui-medium);
+	font-weight: var(--font-semibold);
+}
+
+.isomite-toast-heading span {
+	flex: none;
+	white-space: nowrap;
+	opacity: .8;
+	font-size: var(--font-ui-smaller);
+}
+
+.isomite-toast-detail { margin-block-start: var(--size-4-1); }
+.isomite-progress { margin-block-start: var(--size-4-2); }
+.isomite-progress progress {
+	flex: 1;
+	min-inline-size: 3rem;
+	inline-size: 8rem;
+	accent-color: var(--interactive-accent);
+}
+
+.isomite-progress button[hidden] { display: none; }
+
+/* Sync review, history and recovery */
+.isomite-dialog {
+	--isomite-line: 1px solid var(--background-modifier-border);
+	overflow-wrap: anywhere;
+	line-height: var(--line-height-normal);
+}
+
+.isomite-dialog :is(p, h3, fieldset, dl, dd) {
+	margin: 0;
+}
+
+.isomite-dialog h3 {
+	font-size: var(--font-ui-medium);
+	font-weight: var(--font-semibold);
+}
+
+.isomite-dialog fieldset {
+	border: 0;
+	padding: 0;
+	min-inline-size: 0;
+}
+
+.isomite-dialog .isomite-sr-only {
+	position: absolute;
+	inline-size: 1px;
+	block-size: 1px;
+	clip-path: inset(50%);
+	overflow: hidden;
+	white-space: nowrap;
+}
+
+.isomite-dialog :is(button, input, summary, textarea, [tabindex]):focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: 2px;
+}
+
+.isomite-dialog button {
+	max-inline-size: 100%;
+	white-space: normal;
+	block-size: auto;
+	min-block-size: var(--input-height);
+}
+
+.isomite-dialog :is(code, pre) {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	unicode-bidi: isolate;
+	font-size: var(--font-ui-small);
+}
+
+.isomite-dialog :is(.isomite-meta, .isomite-status, .isomite-activity) {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	font-weight: var(--font-normal);
+}
+
+.isomite-dialog :is(.isomite-status[data-tone="error"], [role="alert"]) {
+	color: var(--text-error);
+}
+
+.isomite-dialog .isomite-note {
+	margin-block: var(--size-4-3);
+	padding-inline-start: var(--size-4-3);
+	border-inline-start: 3px solid var(--color-orange);
+	font-size: var(--font-ui-small);
+}
+
+.isomite-dialog :is(.isomite-rules, .isomite-facts, .isomite-restore:not(:empty)) {
+	margin-block: var(--size-4-3);
+	border-radius: var(--radius-m);
+	padding: var(--size-4-3);
+	background: var(--background-secondary);
+}
+
+.isomite-dialog .isomite-facts {
+	display: grid;
+	grid-template-columns: fit-content(32%) minmax(0, 1fr);
+	gap: var(--size-4-2) var(--size-4-4);
+	font-size: var(--font-ui-small);
+	user-select: text;
+}
+
+.isomite-dialog .isomite-facts dt {
+	color: var(--text-muted);
+}
+
+.isomite-dialog :is(.isomite-counts, .isomite-rule-group, .isomite-activity, .isomite-toolbar, .isomite-sync-history-item, .isomite-version, .isomite-pager, .isomite-footer, .modal-button-container):not([hidden]) {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: var(--size-4-2);
+}
+
+.isomite-dialog :is(.isomite-counts, .isomite-activity) {
+	font-size: var(--font-ui-small);
+	font-variant-numeric: tabular-nums;
+}
+
+.isomite-dialog [data-tone] { --isomite-tone: var(--text-muted); }
+.isomite-dialog :is([data-tone="deletion"], [data-tone="deleted"]) { --isomite-tone: var(--text-error); }
+.isomite-dialog :is([data-tone="warning"], [data-tone="conflicts"]) { --isomite-tone: var(--color-orange); }
+.isomite-dialog :is([data-tone="upload"], [data-tone="updated"]) { --isomite-tone: var(--color-blue); }
+.isomite-dialog :is([data-tone="download"], [data-tone="added"]) { --isomite-tone: var(--color-green); }
+.isomite-dialog [data-tone="scope"] { --isomite-tone: var(--text-accent); }
+
+.isomite-dialog .isomite-counts > span {
+	padding: var(--size-2-2) var(--size-4-2);
+	border-radius: var(--radius-s);
+	background: color-mix(in srgb, var(--isomite-tone) 10%, transparent);
+	font-weight: var(--font-medium);
+}
+
+.isomite-dialog :is(.isomite-file-heading, .isomite-counts, .isomite-activity) > [data-tone]::before {
+	content: "";
+	display: inline-block;
+	inline-size: .5em;
+	block-size: .5em;
+	margin-inline-end: .45em;
+	border-radius: 50%;
+	vertical-align: .1em;
+	background: var(--isomite-tone);
+}
+
+.isomite-dialog :is(.isomite-rules, .isomite-rule-list, .isomite-file-body, .isomite-storage, .isomite-restore) > :not(:first-child, :empty),
+.isomite-dialog .isomite-storage,
+.isomite-dialog .isomite-pager {
+	margin-block-start: var(--size-4-2);
+}
+
+.isomite-dialog :is(.isomite-rule-group, .isomite-rule-list, .isomite-file-body, .isomite-storage) {
+	font-size: var(--font-ui-small);
+}
+
+.isomite-dialog .isomite-rule-list {
+	max-block-size: 14em;
+	overflow: auto;
+	user-select: text;
+}
+
+.isomite-dialog .isomite-toolbar {
+	margin-block: var(--size-4-3);
+}
+
+.isomite-dialog .isomite-toolbar input:is([type="search"], [type="number"]) {
+	min-inline-size: 0;
+	max-inline-size: 100%;
+	flex: 1 1 14em;
+}
+
+.isomite-dialog .isomite-toolbar p {
+	flex-basis: 100%;
+}
+
+.isomite-dialog form.isomite-toolbar label {
+	flex: 1 1 20em;
+	flex-wrap: wrap;
+}
+
+.isomite-dialog :is(.isomite-toolbar, .isomite-choice) label:not([hidden]) {
+	display: flex;
+	align-items: center;
+	gap: var(--size-4-2);
+	font-size: var(--font-ui-small);
+}
+
+.isomite-dialog :is(.isomite-sync-history-item, .isomite-files > details, .isomite-storage) {
+	border-block-start: var(--isomite-line);
+}
+
+.isomite-dialog .isomite-sync-history-item {
+	padding-block: var(--size-4-3);
+}
+
+.isomite-dialog :is(.isomite-sync-history-item > div, .isomite-version > p, .isomite-footer > p) {
+	min-inline-size: 0;
+	flex: 1 1 14em;
+}
+
+.isomite-dialog .isomite-sync-history > p {
+	margin-block-end: var(--size-4-2);
+}
+
+.isomite-dialog summary {
+	padding-block: var(--size-4-2);
+	cursor: pointer;
+}
+
+.isomite-dialog summary::marker {
+	color: var(--text-muted);
+}
+
+.isomite-dialog .isomite-file-heading {
+	display: inline-flex;
+	inline-size: calc(100% - 1.6em);
+	vertical-align: middle;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: var(--size-2-1) var(--size-4-2);
+	font-size: var(--font-ui-small);
+	color: var(--text-muted);
+}
+
+.isomite-dialog .isomite-file-heading code {
+	padding: 0;
+	background: none;
+	color: var(--text-normal);
+	font-family: var(--font-interface);
+	font-size: var(--font-ui-medium);
+	font-weight: var(--font-medium);
+}
+
+.isomite-dialog .isomite-file-body {
+	padding: 0 var(--size-4-2) var(--size-4-3) var(--size-4-4);
+}
+
+.isomite-dialog .isomite-choice label {
+	padding-block: var(--size-4-1);
+	cursor: pointer;
+}
+
+.isomite-dialog .isomite-choice input {
+	flex-shrink: 0;
+}
+
+.isomite-dialog .isomite-restore [role="status"] {
+	color: var(--text-success);
+}
+
+.isomite-dialog :is(.isomite-restore, .isomite-preview):empty {
+	display: none;
+}
+
+.isomite-dialog .isomite-version > :is(.isomite-restore, .isomite-preview) {
+	flex-basis: 100%;
+}
+
+.isomite-dialog .isomite-preview textarea {
+	display: block;
+	inline-size: 100%;
+	min-block-size: 9em;
+	resize: vertical;
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-small);
+}
+
+.isomite-dialog .isomite-pager {
+	justify-content: space-between;
+}
+
+.isomite-dialog .modal-button-container {
+	justify-content: flex-end;
+	margin-block: var(--size-4-3) 0;
+}
+
+.isomite-dialog .isomite-footer {
+	justify-content: flex-end;
+	margin-block-start: var(--size-4-3);
+	padding-block: var(--size-4-3) var(--size-4-1);
+	border-block-start: var(--isomite-line);
+	background: var(--background-primary);
+}
+
+.isomite-dialog .isomite-footer .modal-button-container {
+	margin-block: 0;
+}
+
+@media (min-height: 36rem) and (min-width: 32rem) {
+	.isomite-dialog .isomite-footer {
+		position: sticky;
+		inset-block-end: 0;
+		z-index: 1;
+	}
+
+	.isomite-dialog :is(button, input, summary, textarea, [tabindex]) {
+		scroll-margin-block-end: 6rem;
+	}
+}

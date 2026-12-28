@@ -68,4 +68,4 @@ Do not manually edit generated release notes or changelogs.
 
 ## Release process
 
-Maintainers publish version tags matching `manifest.json`. GitHub Actions runs tests, reproduces `main.js`, creates build-provenance attestations for release assets, and publishes the GitHub release.
+Maintainers publish version tags matching `manifest.json`. GitHub Actions runs tests, reproduces `main.js`, attests `main.js`, `manifest.json` and `styles.css`, and publishes the GitHub release.

@@ -1,10 +1,12 @@
-import { App, Notice, PluginSettingTab, Setting, SettingDefinition, SettingDefinitionItem, TextComponent } from "obsidian";
+import { App, PluginSettingTab, Setting, type SettingDefinition, type SettingDefinitionItem, type SettingDefinitionPage, setIcon, TextComponent } from "obsidian";
 import type IsomitePlugin from "../main";
+import { customRules, replaceCustomRules, rulePatch, scopePages, validateCustomRules } from "./exclusions";
+import { notify } from "./notifications";
 import { isR2BucketName, parseR2Endpoint } from "./r2/endpoint";
 import type { SecretRefs } from "./secrets";
-import { DEFAULT_SCOPE_PATTERNS, SCOPE_GROUPS, sameRules, validateIgnorePatterns } from "./sync/ignore";
+import { DEFAULT_SCOPE_PATTERNS, EXCLUSION_PRESETS, SCOPE_GROUPS } from "./sync/ignore";
 import { SetupError } from "./util/failures";
-import { errorMessage, UserErrorContext, userErrorMessage } from "./util/error";
+import { type UserErrorContext, userErrorMessage } from "./util/error";
 
 export type SetupMode = "initialize" | "pair";
 export type SettingsPatch = Partial<IsomiteSettings> | ((current: Readonly<IsomiteSettings>) => Partial<IsomiteSettings> | undefined);
@@ -63,261 +65,299 @@ export const DEFAULT_SETTINGS: IsomiteSettings = {
 const SETUP_FIELDS = ["endpoint", "bucket", "accessKeyId", "secretAccessKey", "passphrase"] as const;
 type SetupField = typeof SETUP_FIELDS[number];
 type SetupDraft = Partial<Pick<IsomiteSettings, SetupField>>;
-const isScopePattern = (pattern: string) => DEFAULT_SCOPE_PATTERNS.includes(pattern);
 const scopeForKey = (key: string) => SCOPE_GROUPS.find((_, i) => key === `scope:${i}`);
+const presetForKey = (key: string) => EXCLUSION_PRESETS.find((_, i) => key === `exclude:${i}`);
+const methods = [
+	{ id: "initialize", icon: "cloud", name: "New vault", desc: "Start with an empty R2 bucket." },
+	{ id: "pair", icon: "link", name: "Pair device", desc: "Use a code from another device." },
+	{ id: "recover", icon: "history", name: "Recover vault", desc: "Connect to R2 without a code." },
+] as const;
 
 export class IsomiteSettingTab extends PluginSettingTab {
 	private draft: SetupDraft = {};
 	private displayedGlobs?: string[];
+	private checkedPath = "";
 	private working = false;
+	private recovering = false;
+	private wasBusy = false;
+	private refreshOverview?: () => void;
 
-	constructor(
-		app: App,
-		private readonly plugin: IsomitePlugin
-	) {
+	constructor(app: App, private readonly plugin: IsomitePlugin) {
 		super(app, plugin);
+		this.icon = "refresh-cw";
 	}
 
 	private busy = () => this.working || this.plugin.isSyncBusy();
 	private rulesLocked = () => this.busy() || !this.plugin.canEditRules();
 	private hasDraft = () => Object.keys(this.draft).length > 0;
+	private ready = () => this.plugin.isSyncReady();
+	private connected = () => {
+		const { vaultId, confirmedIgnorePatterns, encryptedSyncBaseline, encryptedSyncJournal } = this.plugin.settings;
+		return Boolean((vaultId && confirmedIgnorePatterns) || encryptedSyncBaseline || encryptedSyncJournal);
+	};
+
+	refreshSyncState(): void {
+		this.refreshOverview?.();
+		const busy = this.plugin.isSyncBusy();
+		if (this.wasBusy === busy) return;
+		this.wasBusy = busy;
+		if (this.containerEl?.isConnected && !this.working) this.refreshDomState();
+	}
+
+	hide(): void {
+		this.checkedPath = "";
+		super.hide();
+	}
 
 	getSettingDefinitions(): SettingDefinitionItem[] {
-		const connected = () => {
-			const { vaultId, confirmedIgnorePatterns, encryptedSyncBaseline, encryptedSyncJournal } = this.plugin.settings;
-			return Boolean((vaultId && confirmedIgnorePatterns) || encryptedSyncBaseline || encryptedSyncJournal);
+		const s = this.plugin.settings;
+		const paired = this.connected();
+		const setup = !paired && (!this.ready() || this.recovering);
+		const pairing = !paired && s.setupMode === "pair";
+		const backup: SettingDefinition = {
+			name: "Confirm your credential backup",
+			desc: "Back up your R2 keys and passphrase or recovery key outside the vault. Restart and verify before clearing old credentials.",
+			visible: () => this.plugin.migrationPending() && this.ready(),
+			render: setting => {
+				setting.setClass("isomite-warning");
+				this.action("I have a backup", "encryption", () => this.plugin.confirmCredentialBackup(), this.ready)(setting);
+			},
 		};
-		const manual = () => this.plugin.settings.setupMode !== "pair";
+		const pages = scopePages(this.plugin, {
+			locked: this.rulesLocked,
+			refresh: () => this.update(),
+			path: this.checkedPath,
+			onPath: path => { this.checkedPath = path; },
+			bulk: setting => this.bulkRules(setting),
+		});
+		const connectionItems = this.connectionSettings(paired);
+		const connection: SettingDefinitionPage = {
+			type: "page", name: "Connection and security", visible: !setup,
+			desc: this.hasDraft() ? "Save or discard your changes before syncing." : this.ready()
+				? "R2 credentials, encryption and recovery key" : "Check your credentials and verify encryption here.",
+			items: connectionItems,
+		};
+		if (setup) {
+			const start: SettingDefinitionItem[] = [{
+				type: "group", cls: "isomite-settings isomite-methods", heading: "Connect this device",
+				items: [{ name: "Setup method", aliases: ["pairing", "recover", "new vault"], render: setting => this.setupPicker(setting) }],
+			}];
+			if (pairing) return [...start, {
+				type: "group", cls: "isomite-settings", items: [{
+					name: "Pairing code", desc: "On your other device, open Isomite and select Copy pairing code. Keep this code private.",
+					render: this.secretImport("Pairing code", "Import and connect", "pairing-import", async code => {
+						await this.plugin.importPairingCode(code);
+						notify({ title: "Device paired", detail: "Select Sync to review files.", tone: "success" });
+					}),
+				}],
+			}];
+			// Keep the active connection subpage available if editing an unpaired
+			// vault invalidated verification. The setup screen itself shows the form.
+			return [...start, ...connectionItems, {
+				type: "group", heading: "Files", cls: "isomite-settings", items: [...pages, connection],
+			}];
+		}
 		return [
 			{
-				type: "group",
-				heading: "Setup",
-				items: [
-					{
-						name: "This device",
-						desc: "Set up a new bucket, recover an existing vault or use a pairing code from another device.",
-						control: {
-							type: "dropdown",
-							key: "setupMode",
-							disabled: () => this.busy() || this.hasDraft() || (manual() && connected()),
-							options: {
-								initialize: "Initialize or connect to bucket",
-								pair: "Pair to existing Isomite vault",
-							},
-						},
-					},
-					{
-						name: "Confirm your credential backup",
-						desc: "Save your R2 credentials and passphrase or recovery key outside the vault. Restart Obsidian and check that they still work. Confirming removes old plaintext credentials and previous secret references from plugin settings. Obsidian cannot confirm that it saved new secrets to disk.",
-						visible: () => this.plugin.migrationPending(),
-						render: this.action("I have a backup", "encryption", async () => {
-							await this.plugin.confirmCredentialBackup();
-						}, () => this.plugin.isSyncReady()),
-					},
-					{
-						name: "Protect your credentials",
-						desc: "Isomite uses Obsidian secret storage. Other plugins can read these secrets. If a pairing code leaks, revoke its R2 token and replace it on every device. Use a new bucket and passphrase to replace the exposed encryption key.",
-					},
+				type: "group", cls: "isomite-settings isomite-home", items: [
+					{ name: "Sync status", aliases: ["sync now", "sync history", "last sync"], render: setting => this.overview(setting) },
+					backup,
 				],
 			},
 			{
-				type: "group",
-				heading: "Pair to existing Isomite vault",
-				visible: () => !manual(),
-				items: [
-					{
-						name: "Pairing code",
-						desc: "Paste the code from a connected device. Anyone with the code can read and change the synced vault.",
-						render: this.secretImport("Pairing code", "Import and connect", "pairing-import", async (code) => {
-							await this.plugin.importPairingCode(code);
-							new Notice("Pairing code verified. Name this device, then select Sync to review the files.");
-						}),
-					},
+				type: "group", heading: "Files", cls: "isomite-settings", items: [
+					...pages,
+					{ name: "Changes waiting for review", desc: "Select Sync to review exclusions for all devices.", visible: () => this.plugin.settings.ignorePatternsDirty },
 				],
 			},
 			{
-				type: "group",
-				heading: "Cloudflare R2 and passphrase",
-				visible: manual,
-				items: [
-					...this.setupEditors(),
-					{
-						name: "Test connection",
-						desc: "Check whether the bucket is empty. This read-only check does not change R2.",
-						aliases: ["R2 connection"],
-						render: this.action("Test connection", "connection", async () => {
-							const result = await this.plugin.testR2Connection();
-							new Notice(`Connected to R2. The bucket is ${result.objectCount === 0 ? "empty" : "not empty"}.`);
-						}),
-					},
+				type: "group", heading: "This device", cls: "isomite-settings", items: [
+					{ name: "Device name", desc: "Shown in sync history.", control: { type: "text", key: "deviceName", placeholder: "My laptop", disabled: this.busy, validate: deviceNameError } },
+					{ name: "Check on startup", desc: "Look for changes when Obsidian opens.", aliases: ["automatic sync"], control: { type: "toggle", key: "syncOnStartup", disabled: this.busy } },
+					{ name: "Check after saves", desc: "Wait 30 seconds after edits. Checks never change notes or R2.", aliases: ["automatic sync"], control: { type: "toggle", key: "syncOnSave", disabled: this.busy } },
 				],
 			},
 			{
-				type: "group",
-				heading: "Vault encryption",
-				visible: manual,
-				items: [
+				type: "group", heading: "Vault", cls: "isomite-settings", items: [
 					{
-						name: encryptionStatusName(this.plugin.getEncryptionStatus()),
-						desc: encryptionStatusDescription(this.plugin.getEncryptionStatus()),
-					},
-					{
-						name: "Verify vault encryption",
-						desc: "For a new vault, this creates encryption metadata in a dedicated empty bucket. For an existing vault, this checks the saved passphrase or imported recovery key.",
-						aliases: ["verify passphrase", "initialize bucket"],
-						render: this.action("Verify encryption", "encryption", async () => {
-							await this.plugin.initializeOrVerifyEncryption();
-							new Notice(connected() ? "Encryption verified." : "Encryption verified. If this bucket already has a vault, select Recover an existing vault.");
-						}),
-					},
-					{
-						name: "Recovery key",
-						desc: "Use this key if you forget the passphrase. Store it outside this vault and clear your clipboard history.",
-						aliases: ["backup encryption key"],
-						render: this.action("Copy recovery key", "recovery-export", async () => {
-							await this.plugin.copyRecoveryKey();
-							new Notice("Recovery key copied. Store it safely outside the vault.");
-						}, () => this.plugin.settings.encryptionVerified),
-					},
-					{
-						name: "Recovery key in use",
-						desc: "The imported key takes priority over the passphrase. Before clearing it, save a copy elsewhere. Then verify your passphrase.",
-						visible: () => Boolean(this.plugin.settings.importedRecoveryKey),
-						render: this.action("Clear recovery key", "recovery-import", async () => {
-							await this.saveSetup({ importedRecoveryKey: "" });
-						}),
-					},
-					{
-						name: "Unlock with recovery key",
-						desc: "If you forgot the passphrase, import the recovery key for this bucket. This unlocks the data but does not connect a new device.",
-						aliases: ["restore encryption key"],
-						visible: () => !this.plugin.settings.importedRecoveryKey,
-						render: this.secretImport("Recovery key", "Import", "recovery-import", async (key) => {
-							await this.plugin.importAndVerifyRecoveryKey(key);
-							new Notice("Recovery key imported and verified.");
-						}),
-					},
-					{
-						name: "Recover an existing vault",
-						desc: "No pairing code? Save your R2 details and original passphrase, or import your recovery key. Isomite reads the existing vault without changing R2. Confirm its identity before syncing.",
-						visible: () => !connected(),
-						render: this.action("Recover an existing vault", "encryption", async () => {
-							await this.plugin.recoverExistingVault();
-							if (connected()) new Notice("Vault connected. Select Sync to review the files before downloading.");
-						}),
-					},
-				],
-			},
-			{
-				type: "group",
-				heading: "Synchronization",
-				visible: manual,
-				items: [
-					{
-						name: "Sync status",
-						desc: this.plugin.getSyncStatus(),
-						render: (setting) => { setting.descEl.setAttribute("role", "status"); },
-					},
-					{
-						name: "Device name",
-						desc: "Shown in sync history so you know which device saved each change.",
-						control: { type: "text", key: "deviceName", placeholder: "My laptop", disabled: this.busy, validate: deviceNameError },
-					},
-					{
-						name: "Pair another device",
-						desc: "This code includes your R2 credentials and encryption key or passphrase. Keep it outside the vault and clear your clipboard history.",
-						aliases: ["pairing code", "new device"],
+						name: "Pair another device", desc: "Anyone with this code can read and edit your vault.",
 						visible: () => Boolean(this.plugin.settings.vaultId && this.plugin.settings.encryptedSyncBaseline),
 						render: this.action("Copy pairing code", "pairing-export", async () => {
 							await this.plugin.copyPairingCode();
-							new Notice("Pairing code copied. Anyone with this code can access your vault.", 10_000);
-						}, () => this.plugin.isSyncReady()),
+							notify({ title: "Pairing code copied", detail: "Paste it on the other device, then clear clipboard history.", tone: "warning" });
+						}, this.ready),
 					},
+					connection,
+					{ name: "Verify all files", desc: "Recheck every file after a restore or missing edit.", render: this.action("Verify and review", "sync", () => this.plugin.reviewAndSync(false, true), this.ready) },
+				],
+			},
+		];
+	}
+
+	private overview(setting: Setting): () => void {
+		setting.setClass("isomite-overview");
+		setting.infoEl.setAttr("role", "status");
+		const icon = setting.settingEl.createSpan({ cls: "isomite-icon", attr: { "aria-hidden": true } });
+		setting.settingEl.prepend(icon);
+		if (this.ready()) this.action("Sync", "sync", () => this.plugin.reviewAndSync(), this.ready, true)(setting);
+		if (this.ready() && this.plugin.settings.encryptedSyncBaseline) this.action("View history", "history", () => this.plugin.openSyncHistory(), this.ready)(setting);
+		const render = () => {
+			const { title, tone, detail } = this.plugin.getSyncSummary();
+			const { lastSuccessfulSync, bucket } = this.plugin.settings;
+			setting.settingEl.setAttr("data-tone", tone);
+			setIcon(icon, tone === "error" || tone === "warning" ? "triangle-alert" : tone === "progress" ? "refresh-cw" : tone === "success" ? "cloud-check" : "cloud");
+			setting.setName(title).setDisabled(this.busy());
+			setting.descEl.empty();
+			setting.descEl.createDiv({ text: [bucket, lastSuccessfulSync && `Last sync: ${new Date(lastSuccessfulSync).toLocaleString()}`].filter(Boolean).join(" · ") });
+			if (detail) setting.descEl.createDiv({ text: detail, cls: "isomite-status-detail" });
+		};
+		render();
+		this.refreshOverview = render;
+		return () => {
+			icon.remove();
+			if (this.refreshOverview === render) this.refreshOverview = undefined;
+		};
+	}
+
+	private setupPicker(setting: Setting): void {
+		setting.setClass("isomite-picker");
+		const active = this.recovering ? "recover" : this.plugin.settings.setupMode;
+		const choices = setting.controlEl;
+		choices.setAttrs({ role: "group", "aria-label": "Connect this device" });
+		for (const method of methods) {
+			setting.addButton(button => {
+				const item = button.buttonEl;
+				item.setAttr("aria-pressed", method.id === active ? "true" : "false");
+				setIcon(item.createSpan({ attr: { "aria-hidden": true } }), method.icon);
+				item.createEl("strong", { text: method.name });
+				item.createSpan({ text: method.desc });
+				button.onClick(async () => {
+					if (this.busy() || this.connected() || method.id === active) return;
+					if (this.hasDraft()) return this.unsaved();
+					const mode = method.id === "pair" ? "pair" : "initialize";
+					this.working = true;
+					setting.setDisabled(true);
+					try {
+						if (mode !== this.plugin.settings.setupMode) await this.plugin.saveSettings({ setupMode: mode });
+						this.recovering = method.id === "recover";
+					} catch (error) {
+						this.saveError(error);
+					} finally {
+						this.working = false;
+						this.update();
+						choices.querySelector<HTMLButtonElement>("button[aria-pressed=true]")?.focus({ preventScroll: true });
+					}
+				});
+			});
+		}
+	}
+
+	private connectionSettings(paired: boolean): SettingDefinitionItem[] {
+		const settings = this.plugin.settings;
+		const recovering = !paired && this.recovering;
+		const saved = () => !!(settings.endpoint && settings.bucket && settings.accessKeyId && settings.secretAccessKey);
+		const hasKey = () => Boolean(settings.passphrase || settings.importedRecoveryKey);
+		const recover = {
+			name: "Recover an existing vault", desc: "Check the vault identity before connecting. Nothing is uploaded.",
+			render: this.action("Recover vault", "encryption", async () => {
+				await this.plugin.recoverExistingVault();
+				if (this.connected()) {
+					this.recovering = false;
+					notify({ title: "Vault connected", detail: "Select Sync to review files.", tone: "success" });
+				}
+			}, () => saved() && hasKey(), true),
+		};
+		const verify = {
+			name: this.ready() ? "Encryption verified" : "Vault encryption",
+			desc: paired || this.ready() ? "Check that your saved key unlocks this vault." : "Set up encryption in an empty bucket or verify your saved key.",
+			render: this.action("Verify encryption", "encryption", async () => {
+				await this.plugin.initializeOrVerifyEncryption();
+				notify({ tone: "success", title: "Encryption verified", detail: paired ? undefined : "Select Sync to review files." });
+			}, () => saved() && hasKey(), !this.ready()),
+		};
+		return [
+			{
+				type: "group", heading: "Cloudflare R2", cls: "isomite-settings isomite-connection", items: [
+					...this.setupEditors(recovering || paired || this.ready()),
 					{
-						name: "Sync now",
-						desc: "Review changes before applying them. The first upload creates a local ZIP in .isomite-backups/. Isomite does not encrypt this ZIP.",
-						aliases: ["manual sync", "sync now"],
-						render: this.action(this.plugin.isSyncBusy() ? "Sync in progress…" : "Sync", "sync", async () => {
-							const sync = this.plugin.reviewAndSync();
-							this.update();
-							await sync;
-						}, () => this.plugin.isSyncReady()),
+						name: "Bucket access", desc: "Test read access without changing R2.", visible: () => saved() && !this.hasDraft(),
+						render: this.action("Test connection", "connection", async () => {
+							const result = await this.plugin.testR2Connection();
+							notify({ tone: "success", title: "Connected to R2", detail: result.objectCount ? "The bucket contains files." : "The bucket is empty." });
+						}),
 					},
-					{
-						name: "Verify all files",
-						desc: "Read every file in scope before review. Use this after an external restore or if a change is missing. Large vaults take longer.",
-						render: this.action("Verify and review", "sync", () => this.plugin.reviewAndSync(false, true), () => this.plugin.isSyncReady()),
-					},
-					{
-						name: "Sync history",
-						desc: "See when this vault changed and which device saved each revision.",
-						visible: () => Boolean(this.plugin.settings.encryptedSyncBaseline),
-						render: this.action("View history", "history", () => this.plugin.openSyncHistory(), () => this.plugin.isSyncReady()),
-					},
-					{
-						name: "Check on startup",
-						desc: "Check for changes when Obsidian starts. Matching files can update the local checkpoint. Select Sync to review and apply changes.",
-						aliases: ["automatic sync", "sync on startup"],
-						control: { type: "toggle", key: "syncOnStartup", disabled: this.busy },
-					},
-					{
-						name: "Check after saves",
-						desc: "Check for changes after 30 seconds without edits. Checks never write to R2 or change your notes.",
-						aliases: ["save trigger", "automatic sync", "sync after saves"],
-						control: { type: "toggle", key: "syncOnSave", disabled: this.busy },
-					},
+					{ ...(recovering ? recover : verify), visible: () => saved() && hasKey() && !this.hasDraft() },
+					...(!paired && !recovering && this.ready() ? [recover] : []),
 				],
 			},
 			{
-				type: "group",
-				heading: "Sync scope",
-				visible: manual,
-				items: [
+				type: "group", heading: "Recovery key", cls: "isomite-settings", visible: () => saved() && !this.hasDraft(), items: [
 					{
-						name: "Shared by all paired devices",
-						desc: "Update Isomite on every device before changing scope. Older versions may sync private plugin data or treat exclusions as deletions. Review and confirm changes in Sync.",
+						name: "Back up your key", desc: "Keep it outside the vault. It unlocks your files without the passphrase.", visible: this.ready,
+						render: this.action("Copy recovery key", "recovery-export", async () => {
+							await this.plugin.copyRecoveryKey();
+							notify({ title: "Recovery key copied", detail: "Save it securely, then clear clipboard history.", tone: "warning" });
+						}, this.ready),
 					},
 					{
-						name: "Rules not loaded",
-						desc: "Select Sync to load the vault's current rules before editing them.",
-						visible: () => !this.busy() && !this.plugin.canEditRules(),
+						name: "Using a recovery key", desc: "To switch back to your passphrase, back up this key before clearing it.", visible: () => !!settings.importedRecoveryKey,
+						render: this.action("Clear recovery key", "recovery-import", () => this.saveSetup({ importedRecoveryKey: "" })),
 					},
 					{
-						name: "Scope changes pending review",
-						desc: "This device has a draft. Select Sync to review it before it takes effect on other devices.",
-						visible: () => this.plugin.settings.ignorePatternsDirty,
-					},
-					...SCOPE_GROUPS.map((group, index): SettingDefinition => ({
-						name: group.name,
-						desc: scopeDescription(group, this.plugin.settings.customIgnorePatterns),
-						control: { type: "toggle", key: `scope:${index}`, disabled: this.rulesLocked },
-					})),
-					{
-						name: "Advanced exclusions",
-						desc: "Enter one glob per line. These rules exclude files even if a scope switch is on. The switches manage their own patterns separately.",
-						aliases: ["exclude files", "ignore folders", "glob", "global ignore patterns"],
-						control: {
-							type: "textarea",
-							key: "customIgnorePatternsText",
-							placeholder: "Private/**\nArchive/*.zip",
-							rows: 4,
-							disabled: this.rulesLocked,
-							validate: (value) => {
-								try { advancedPatterns(value); }
-								catch (error) { return errorMessage(error); }
-							},
-						},
+						name: "Unlock with recovery key", desc: "Use the original key instead of a forgotten passphrase.", visible: () => !settings.importedRecoveryKey,
+						render: this.secretImport("Recovery key", "Import", "recovery-import", async key => {
+							await this.plugin.importAndVerifyRecoveryKey(key);
+							notify({ title: "Recovery key verified", tone: "success" });
+						}),
 					},
 				],
 			},
 		];
 	}
 
-	private setupEditors(): SettingDefinition[] {
+	private bulkRules(setting: Setting): void {
+		setting.setClass("isomite-bulk");
+		const details = setting.controlEl.createEl("details");
+		details.createEl("summary", { text: "Edit patterns as text" });
+		details.createEl("p", { text: "One custom pattern per line. Presets are managed separately." });
+		const input = details.createEl("textarea", {
+			attr: { "aria-label": "Custom exclusions, one pattern per line" }, placeholder: "One pattern per line",
+		});
+		input.spellcheck = false;
+		const apply = details.createEl("button", { text: "Save rules", type: "button", cls: "mod-cta" });
+		const discard = details.createEl("button", { text: "Discard", type: "button" });
+		const reset = () => {
+			input.value = String(this.getControlValue("customIgnorePatternsText"));
+			input.disabled = apply.disabled = this.rulesLocked();
+			setting.setErrorMessage(null);
+		};
+		reset();
+		discard.addEventListener("click", () => { reset(); details.open = false; });
+		apply.addEventListener("click", () => {
+			if (this.rulesLocked()) return;
+			const lines = input.value.split("\n");
+			try {
+				const rules = validateCustomRules(lines);
+				if (rules.some(rule => rule.startsWith("!") && !this.displayedGlobs?.includes(rule))) {
+					throw new SetupError("A leading ! can exclude every other file. Enter only paths to exclude.");
+				}
+			} catch (error) {
+				setting.setErrorMessage(error instanceof SetupError ? error.message : "Use vault paths without a leading / or ..");
+				setting.errorEl?.setAttr("role", "alert");
+				input.focus();
+				return;
+			}
+			apply.disabled = true;
+			void this.setControlValue("customIgnorePatternsText", input.value);
+		});
+	}
+
+	private setupEditors(existing: boolean): SettingDefinition[] {
 		const editors = new Map<SetupField, { setting: Setting; text: TextComponent }>();
 		const field = (key: SetupField, name: string, desc: string, placeholder: string): SettingDefinition => ({
 			name, desc,
 			render: (setting) => {
+				setting.setClass("isomite-field");
 				setting.addText((text) => {
 					editors.set(key, { setting, text });
 					if (key !== "endpoint" && key !== "bucket") mask(text);
@@ -336,43 +376,53 @@ export class IsomiteSettingTab extends PluginSettingTab {
 								showError(bucket.setting, bucket.text, null);
 							}
 						}
-						showError(setting, text, setupError(key, value));
+						showError(setting, text, null);
 						this.refreshDomState();
 					});
-					text.inputEl.addEventListener("blur", () => { text.setValue(this.setupValue(key)); });
+					text.inputEl.addEventListener("blur", () => {
+						text.setValue(this.setupValue(key));
+						if (this.setupValue(key)) showError(setting, text, setupError(key, this.setupValue(key)));
+					});
 				});
 				return () => { editors.delete(key); };
 			},
 		});
 		return [
-			field("endpoint", "S3 API endpoint", "Include the bucket name in the URL to fill the next field automatically.", "https://<ACCOUNT_ID>.r2.cloudflarestorage.com/<BUCKET>"),
-			field("bucket", "R2 bucket name", "Use the exact name shown in Cloudflare R2.", "my-obsidian-vault"),
-			field("accessKeyId", "Access key ID", "Use an R2 API token with Object Read & Write permission for this bucket only.", "R2 access key ID"),
-			field("secretAccessKey", "Secret access key", "Cloudflare shows this key only when you create the token.", "R2 secret access key"),
-			field("passphrase", "Vault passphrase", "Save a copy outside this vault. For an existing vault, enter its original passphrase or import a recovery key below. Editing this field does not rotate the vault key.", "Use a long, unique passphrase"),
+			field("endpoint", "S3 API endpoint", "Paste the bucket URL to fill both fields.", "https://…r2.cloudflarestorage.com"),
+			field("bucket", "R2 bucket name", "", "my-vault"),
+			field("accessKeyId", "Access key ID", "Use an R2 token with Object Read & Write access to this bucket only.", "Access key ID"),
+			field("secretAccessKey", "Secret access key", "", "Secret access key"),
+			field("passphrase", "Vault passphrase", this.plugin.settings.importedRecoveryKey ? "Your imported recovery key takes priority." : existing ? "Use the original passphrase, or leave blank to import a recovery key after saving." : "Use a unique passphrase. Keep a copy outside your vault.", existing ? "Original passphrase" : "New passphrase"),
 			{
-				name: "Unsaved setup changes",
-				desc: "Save these details on this device before testing the connection or verifying encryption.",
-				visible: this.hasDraft,
+				name: "Save on this device",
+				desc: "Obsidian stores your keys. Other plugins can access them.",
+				visible: () => this.hasDraft() || !this.plugin.settings.endpoint,
 				render: (setting) => {
 					setting.addButton((button) => {
 						button.setButtonText("Save").setCta().setDisabled(this.busy());
 						button.onClick(async () => {
-							if (this.busy() || !this.hasDraft()) return;
+							if (this.busy()) return;
 							for (const key of SETUP_FIELDS) {
-								const message = setupError(key, this.setupValue(key));
+								const message = key === "passphrase" && !existing && !this.setupValue(key) && !this.plugin.settings.importedRecoveryKey
+									? "Create a passphrase, or choose Recover vault." : setupError(key, this.setupValue(key));
 								const editor = editors.get(key);
 								if (!message) continue;
 								if (editor) {
 									showError(editor.setting, editor.text, message);
 									editor.text.inputEl.focus();
-								} else new Notice(message);
+								} else notify({ title: "Check your details", detail: message, tone: "warning" });
 								return;
 							}
 							this.working = true;
 							setting.setDisabled(true);
 							try {
-								if (await this.saveSetup(this.draft)) this.draft = {};
+								await this.saveSetup(this.draft);
+								this.draft = {};
+								const next = this.recovering ? "Select Recover vault to check the vault identity." : "Select Verify encryption to continue.";
+								const hasKey = this.setupValue("passphrase") || this.plugin.settings.importedRecoveryKey;
+								notify({ title: "Connection details saved", detail: hasKey ? next : "Import your recovery key.", tone: "success" });
+							} catch (error) {
+								this.saveError(error);
 							} finally {
 								this.working = false;
 								this.update();
@@ -400,25 +450,29 @@ export class IsomiteSettingTab extends PluginSettingTab {
 		else this.draft[key] = value;
 	}
 
-	private async saveSetup(changes: SetupDraft & { importedRecoveryKey?: string }): Promise<boolean> {
-		try {
-			await this.plugin.saveSettings({ ...changes, encryptionVerified: false });
-			this.plugin.clearCachedEncryptionKeys();
-			return true;
-		} catch {
-			new Notice("Setup was not saved. Check Obsidian secret storage and vault write access, then try again.", 10_000);
-			return false;
-		}
+	private async saveSetup(changes: SetupDraft & { importedRecoveryKey?: string }): Promise<void> {
+		await this.plugin.saveSettings({ ...changes, encryptionVerified: false });
+		this.plugin.clearCachedEncryptionKeys();
+	}
+
+	private saveError(error: unknown): void {
+		const detail = error instanceof SetupError ? error.message : "Check secret storage and vault write access.";
+		notify({ title: "Settings not saved", detail, tone: "error" });
+	}
+
+	private unsaved(): void {
+		notify({ title: "Unsaved changes", detail: "Save or discard your connection changes first.", tone: "info" });
 	}
 
 	private secretImport(label: string, button: string, context: UserErrorContext, run: (code: string) => Promise<void>) {
 		return (setting: Setting) => {
+			setting.setClass("isomite-secret");
 			setting.addText((text) => {
 				mask(text);
 				text.inputEl.setAttribute("aria-label", label);
 				text.setPlaceholder(`Paste ${label.toLowerCase()}`).setDisabled(this.busy());
 				text.onChange(() => showError(setting, text, null));
-				this.action(button, context, () => run(text.getValue().trim()), () => true, () => {
+				this.action(button, context, () => run(text.getValue().trim()), () => true, true, () => {
 					if (text.getValue().trim()) return true;
 					showError(setting, text, `Paste a ${label.toLowerCase()} first.`);
 					text.inputEl.focus();
@@ -428,31 +482,29 @@ export class IsomiteSettingTab extends PluginSettingTab {
 		};
 	}
 
-	private action(label: string, context: UserErrorContext, run: () => Promise<void>, ready = () => true, validate = () => true) {
+	private action(label: string, context: UserErrorContext, run: () => Promise<void>, ready = () => true, primary = false, validate = () => true) {
 		return (setting: Setting) => {
-			setting.addButton((button) => {
+			setting.addButton(button => {
 				button.setButtonText(label).setDisabled(this.busy() || !ready());
-				if (context === "sync" || context === "pairing-import") button.setCta();
+				if (primary) button.setCta();
 				button.onClick(async () => {
 					if (this.busy() || !ready()) return;
-					if (this.hasDraft()) {
-						new Notice("Save or discard your R2 and passphrase changes first.");
-						return;
-					}
+					if (this.hasDraft()) return this.unsaved();
 					if (!validate()) return;
 					this.working = true;
 					setting.setErrorMessage(null).setDisabled(true);
+					button.setButtonText("Working…");
 					this.refreshDomState();
 					try {
 						await run();
 					} catch (error) {
-						const message = userErrorMessage(context, error);
-						new Notice(message, 10_000);
-						setting.setErrorMessage(message).setDisabled(false);
-						setting.errorEl?.setAttribute("role", "alert");
+						setting.setErrorMessage(userErrorMessage(context, error));
+						setting.errorEl?.setAttr("role", "alert");
 						return;
 					} finally {
 						this.working = false;
+						setting.setDisabled(false);
+						button.setButtonText(label);
 						this.refreshDomState();
 					}
 					this.update();
@@ -464,35 +516,28 @@ export class IsomiteSettingTab extends PluginSettingTab {
 	getControlValue(key: string): unknown {
 		const settings = this.plugin.settings;
 		switch (key) {
-			case "setupMode":
 			case "deviceName":
 			case "syncOnStartup":
 			case "syncOnSave":
 				return settings[key];
-			case "bucket":
-			case "accessKeyId":
-				return this.setupValue(key);
 			case "customIgnorePatternsText":
-				this.displayedGlobs = settings.customIgnorePatterns.filter((pattern) => !isScopePattern(pattern));
+				this.displayedGlobs = customRules(settings.customIgnorePatterns);
 				return this.displayedGlobs.join("\n");
-			default:
-				return scopeForKey(key)?.patterns.every((pattern) => !settings.customIgnorePatterns.includes(pattern));
+			default: {
+				const preset = presetForKey(key);
+				return preset ? settings.customIgnorePatterns.includes(preset.pattern) :
+					scopeForKey(key)?.patterns.every((pattern) => !settings.customIgnorePatterns.includes(pattern));
+			}
 		}
 	}
 
 	async setControlValue(key: string, value: unknown): Promise<void> {
-		if (this.busy()) return;
+		if (this.busy()) {
+			this.update();
+			return;
+		}
 		let patch: SettingsPatch;
 		switch (key) {
-			case "setupMode":
-				if (this.hasDraft() || (value !== "initialize" && value !== "pair")) return;
-				patch = { setupMode: value };
-				break;
-			case "bucket":
-			case "accessKeyId":
-				if (typeof value === "string") this.stage(key, value.trim());
-				this.refreshDomState();
-				return;
 			case "deviceName":
 				if (typeof value !== "string" || deviceNameError(value)) return;
 				patch = { deviceName: value.trim() };
@@ -505,21 +550,17 @@ export class IsomiteSettingTab extends PluginSettingTab {
 			default: {
 				if (this.rulesLocked()) return;
 				if (key === "customIgnorePatternsText" && typeof value === "string") {
-					const previous = this.displayedGlobs;
-					const updated = advancedPatterns(value);
+					const previous = this.displayedGlobs ?? customRules(this.plugin.settings.customIgnorePatterns);
+					const updated = validateCustomRules(value.split("\n"));
+					patch = replaceCustomRules(previous, updated);
 					this.displayedGlobs = updated;
-					patch = (current) => {
-						if (previous && !sameRules(previous, current.customIgnorePatterns.filter((pattern) => !isScopePattern(pattern)))) {
-							throw new SetupError("The shared exclusions changed. Review the updated list and enter your edit again.");
-						}
-						return rulePatch(current, [...current.customIgnorePatterns.filter(isScopePattern), ...updated]);
-					};
 				} else {
-					const group = scopeForKey(key);
-					if (!group || typeof value !== "boolean") return;
-					patch = (current) => {
-						const next = current.customIgnorePatterns.filter((pattern) => !group.patterns.includes(pattern));
-						if (!value) next.push(...group.patterns);
+					const preset = presetForKey(key);
+					const patterns = preset ? [preset.pattern] : scopeForKey(key)?.patterns;
+					if (!patterns || typeof value !== "boolean") return;
+					patch = current => {
+						const next = current.customIgnorePatterns.filter(rule => !patterns.includes(rule));
+						if (preset ? value : !value) next.push(...patterns);
 						return rulePatch(current, next);
 					};
 				}
@@ -528,29 +569,13 @@ export class IsomiteSettingTab extends PluginSettingTab {
 		}
 		try {
 			await this.plugin.saveSettings(patch);
-			this.refreshDomState();
+			if (key !== "deviceName") this.update();
 		} catch (error) {
+			this.displayedGlobs = undefined;
 			this.update();
-			new Notice(error instanceof SetupError ? error.message : "Could not save settings. Check Obsidian secret storage and vault write access.", 10_000);
+			this.saveError(error);
 		}
-		if (key === "setupMode") this.update();
 	}
-}
-
-function rulePatch(current: Readonly<IsomiteSettings>, next: string[]): Partial<IsomiteSettings> | undefined {
-	if (!sameRules(current.customIgnorePatterns, next)) return { customIgnorePatterns: next.sort(), ignorePatternsDirty: true };
-}
-
-function scopeDescription(group: typeof SCOPE_GROUPS[number], current: string[]): string {
-	const omitted = group.patterns.filter((pattern) => !current.includes(pattern));
-	if (!omitted.length || omitted.length === group.patterns.length) return group.description;
-	return `${group.description} Only some of these files are excluded. Turn this switch on and back off to exclude the whole group.`;
-}
-
-function advancedPatterns(text: string): string[] {
-	const patterns = validateIgnorePatterns(text.split("\n"));
-	if (patterns.some(isScopePattern)) throw new Error("Use the sync scope switches to change built-in exclusions.");
-	return patterns;
 }
 
 function mask(text: TextComponent): void {
@@ -586,20 +611,4 @@ function setupError(field: SetupField, value: string): string | null {
 
 function deviceNameError(value: string): string | undefined {
 	if (!value.trim() || value.trim().length > 80) return "Enter a device name between 1 and 80 characters.";
-}
-
-function encryptionStatusName(status: "missing" | "unverified" | "encrypted"): string {
-	switch (status) {
-		case "missing": return "Encryption not set up";
-		case "unverified": return "Encryption needs verification";
-		case "encrypted": return "Vault is encrypted";
-	}
-}
-
-function encryptionStatusDescription(status: "missing" | "unverified" | "encrypted"): string {
-	switch (status) {
-		case "missing": return "Save a vault passphrase above or import a recovery key below. Sync is disabled until encryption is ready.";
-		case "unverified": return "Verify the passphrase or recovery key before syncing.";
-		case "encrypted": return "This device can unlock the vault. Files, filenames and sync history are encrypted before upload.";
-	}
 }

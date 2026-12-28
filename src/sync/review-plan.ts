@@ -51,12 +51,43 @@ export function rowLabel({ entry, scope }: ReviewRow, choice?: Choice): string {
 	}
 }
 
+type Tone = "warning" | "deletion" | "upload" | "download" | "scope";
+
+function chosenAction(entry: SyncPlanEntry, choice?: Choice) {
+	if (entry.action !== "chooseDeleteOrEdit" || !choice) return entry.action;
+	if (choice === "delete") return entry.local ? "deleteLocal" : "deleteRemote";
+	return entry.local ? "upload" : "download";
+}
+
+export function rowTone({ entry }: ReviewRow, choice?: Choice): Tone {
+	if (!entry || entry.action === "noop") return "scope";
+	const action = chosenAction(entry, choice);
+	if (action === "deleteLocal" || action === "deleteRemote") return "deletion";
+	if (action === "upload" && !entry.remote) return "upload";
+	if (action === "download" && !entry.local) return "download";
+	return "warning";
+}
+
+export function pathCount(start: number, end: number, total: number): string {
+	if (!total) return "No matching paths.";
+	if (!start && end === total) return total === 1 ? "1 path" : `${total} paths`;
+	return `Paths ${start + 1} to ${end} of ${total}`;
+}
+
 export function bytes(size: number): string {
-	return `${size.toLocaleString()} ${size === 1 ? "byte" : "bytes"}`;
+	if (size < 1024) return `${size.toLocaleString()} ${size === 1 ? "byte" : "bytes"}`;
+	const units = ["KiB", "MiB", "GiB", "TiB"];
+	let index = 0;
+	size /= 1024;
+	while (size >= 1024 && index < units.length - 1) {
+		size /= 1024;
+		index++;
+	}
+	return `${size.toLocaleString(undefined, { maximumFractionDigits: 1 })} ${units[index]}`;
 }
 
 /** Count planned file writes, not network requests. R2 may reuse identical content. */
-export function reviewSummary(rows: ReviewRow[], decisions: ReadonlyMap<string, Choice>): string {
+export function reviewCounts(rows: ReviewRow[], decisions: ReadonlyMap<string, Choice>) {
 	let choices = 0, replacements = 0, trash = 0, remove = 0, copies = 0, merges = 0;
 	let included = 0, excluded = 0, uploads = 0, downloads = 0, upBytes = 0, downBytes = 0;
 	for (const { entry, scope } of rows) {
@@ -64,14 +95,10 @@ export function reviewSummary(rows: ReviewRow[], decisions: ReadonlyMap<string, 
 		if (scope === "excluded") excluded++;
 		if (!entry || entry.action === "noop") continue;
 		const { local, remote } = entry;
-		let action = entry.action;
+		const action = chosenAction(entry, decisions.get(entry.path));
 		if (action === "chooseDeleteOrEdit") {
-			const choice = decisions.get(entry.path);
-			if (!choice) {
-				choices++;
-				continue;
-			}
-			action = choice === "delete" ? (local ? "deleteLocal" : "deleteRemote") : (local ? "upload" : "download");
+			choices++;
+			continue;
 		}
 		if (action === "deleteLocal") trash++;
 		if (action === "deleteRemote") remove++;
@@ -98,12 +125,19 @@ export function reviewSummary(rows: ReviewRow[], decisions: ReadonlyMap<string, 
 			downBytes += entry.resolvedContent?.byteLength ?? 0;
 		}
 	}
-	const risks = [
-		["Choices left", choices], ["Replacements", replacements], ["Move to local trash", trash],
-		["Remove from R2", remove], ["Conflict copies", copies], ["Merges", merges],
-		["Newly included", included], ["Newly excluded", excluded],
-	].filter(([, count]) => count).map(([label, count]) => `${label}: ${count}`);
-	if (uploads) risks.push(`Uploads to R2: ${uploads} (${bytes(upBytes)})`);
-	if (downloads) risks.push(`Downloads to this device: ${downloads} (${bytes(downBytes)})`);
-	return risks.join(" · ") || "No file changes.";
+	const counts: { text: string; tone: Tone }[] = [];
+	function add(label: string, count: number, tone: Tone, size?: number) {
+		if (count) counts.push({ text: `${label}: ${count}${size === undefined ? "" : ` (${bytes(size)})`}`, tone });
+	}
+	add("Choices left", choices, "warning");
+	add("Replacements", replacements, "warning");
+	add("Move to local trash", trash, "deletion");
+	add("Remove from R2", remove, "deletion");
+	add("Conflict copies", copies, "warning");
+	add("Merges", merges, "warning");
+	add("Newly included", included, "scope");
+	add("Newly excluded", excluded, "scope");
+	add("Uploads to R2", uploads, "upload", upBytes);
+	add("Downloads to this device", downloads, "download", downBytes);
+	return counts;
 }

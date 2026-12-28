@@ -1,5 +1,6 @@
 import { NetworkError, SetupError } from "./src/util/failures";
-import { Notice, Plugin, setIcon } from "obsidian";
+import { Plugin, setIcon } from "obsidian";
+import { type Feedback, notify, SyncProgressNotice } from "./src/notifications";
 import { DerivedKeys, exportRecoveryKey } from "./src/crypto/crypto";
 import { EncryptionSession } from "./src/crypto/bucket-encryption";
 import { obsidianR2Transport } from "./src/r2/obsidian-request";
@@ -25,6 +26,11 @@ import { RemoteRevision } from "./src/sync/types";
 import { ObsidianSyncVaultAdapter } from "./src/sync/vault-adapter";
 import { userErrorMessage, UserErrorContext } from "./src/util/error";
 
+const phaseTitle: Record<SyncPhase, string> = {
+	checking: "Checking files", reviewing: "Waiting for review", preparing: "Preparing changes",
+	committing: "Saving changes", reconciling: "Checking interrupted sync", applying: "Updating files", complete: "Finishing sync",
+};
+
 export default class IsomitePlugin extends Plugin {
 	settings: IsomiteSettings = { ...DEFAULT_SETTINGS };
 	private secrets!: LocalSecrets;
@@ -45,9 +51,13 @@ export default class IsomitePlugin extends Plugin {
 	private startupTimer?: number;
 	private ribbon?: HTMLElement;
 	private statusBar?: HTMLElement;
-	private progressNotice?: Notice;
-	private lastPercent = -1;
-	private status = "";
+	private settingsTab?: IsomiteSettingTab;
+	private readonly progressNotice = new SyncProgressNotice(() => {
+		if (this.phase && canCancel(this.phase)) this.controller?.abort();
+	});
+	private result?: Feedback;
+	private lastAlert?: string;
+	private syncNotice?: ReturnType<typeof notify>;
 	private unloaded = false;
 
 	async onload(): Promise<void> {
@@ -57,23 +67,24 @@ export default class IsomitePlugin extends Plugin {
 		this.needsFullScan = true;
 		try {
 			await this.loadSettings();
-			if (this.settingsStore.cleanupWarning) new Notice(this.settingsStore.cleanupWarning, 15000);
+			if (this.settingsStore.cleanupWarning) notify({ tone: "warning", title: "Check your settings backup", detail: this.settingsStore.cleanupWarning });
 		} catch (error) {
-			new Notice("Isomite could not verify local settings. Keep the plugin folder intact. Check vault permissions, then restart Obsidian.", 15000);
+			notify({ tone: "error", title: "Could not verify settings", detail: "Keep the plugin folder intact. Check vault permissions, then restart Obsidian." });
 			throw error;
 		}
-		this.addSettingTab(new IsomiteSettingTab(this.app, this));
+		this.settingsTab = new IsomiteSettingTab(this.app, this);
+		this.addSettingTab(this.settingsTab);
 		this.ribbon = this.addRibbonIcon("refresh-cw", "Sync Isomite", () => {
 			if (!this.phase) void this.reviewAndSync();
 			else if (canCancel(this.phase)) this.controller?.abort();
-			else new Notice("Finishing a confirmed sync. Keep Obsidian open.");
+			else notify({ tone: "info", title: "Finishing sync", detail: "Keep Obsidian open." });
 		});
 		this.statusBar = this.addStatusBarItem();
 		this.refreshStatus();
 		this.addCommand({ id: "sync-review", name: "Sync vault", callback: () => void this.reviewAndSync() });
 		this.addCommand({ id: "sync-verify", name: "Verify all files and review sync", callback: () => void this.reviewAndSync(false, true) });
 		this.addCommand({ id: "sync-history", name: "View sync history", callback: () => {
-			void this.openSyncHistory().catch((error) => new Notice(userErrorMessage("history", error)));
+			void this.openSyncHistory().catch((error) => notify({ tone: "error", title: "Could not open history", detail: userErrorMessage("history", error) }));
 		} });
 		// A mobile suspension can hide external edits, even with preserved timestamps.
 		if (typeof document !== "undefined") this.registerDomEvent(document, "visibilitychange", () => {
@@ -102,7 +113,8 @@ export default class IsomitePlugin extends Plugin {
 		// A host unload is not a user cancellation. Leave any committed plan
 		// on disk and stop the old instance at the next safe boundary.
 		this.controller?.abort();
-		this.progressNotice?.hide();
+		this.progressNotice.hide();
+		this.syncNotice?.hide();
 		this.resetSession();
 	}
 
@@ -114,10 +126,19 @@ export default class IsomitePlugin extends Plugin {
 		return !this.isSyncBusy() && !this.settings.encryptedSyncJournal && (!this.settings.vaultId || this.settings.confirmedIgnorePatterns !== undefined);
 	}
 
+	getSyncSummary(): Feedback {
+		if (this.phase) return { title: phaseTitle[this.phase], tone: "progress" };
+		if (!this.isSyncReady()) return { title: "Finish setup", detail: "Check your connection and verify encryption.", tone: "info" };
+		if (this.result?.tone === "error") return this.result;
+		if (this.settings.encryptedSyncJournal) return { title: "Sync interrupted", detail: "Select Sync to resume.", tone: "warning" };
+		if (this.result) return this.result;
+		return { title: this.settings.encryptedSyncBaseline ? "Ready to sync" : "Ready for your first sync", tone: "info" };
+	}
+
 	getSyncStatus(): string {
+		const { title, detail } = this.getSyncSummary();
 		const last = this.settings.lastSuccessfulSync;
-		const state = this.settings.encryptedSyncJournal && !this.phase ? "Interrupted sync. Select Sync to resume." : this.status;
-		return [state, last ? `Last sync: ${new Date(last).toLocaleString()}` : "No completed sync yet"].filter(Boolean).join(" · ");
+		return [title, detail, last && `Last sync: ${new Date(last).toLocaleString()}`].filter(Boolean).join(" · ");
 	}
 
 	private pluginDirectory(): string {
@@ -132,7 +153,8 @@ export default class IsomitePlugin extends Plugin {
 		if (!this.isSyncReady() || this.isSyncBusy() || this.pendingSaves) throw new SetupError("Finish setup and verify encryption first.");
 		await this.updateSettings({}, true);
 		const warning = this.settingsStore.cleanupWarning;
-		new Notice(warning ?? "Removed previous credentials from Isomite settings. Keep your independent backup.", warning ? 15000 : 6000);
+		notify(warning ? { title: "Check your settings backup", detail: warning, tone: "warning" } :
+			{ title: "Backup confirmed", detail: "Previous credentials removed from settings.", tone: "success" });
 	}
 
 	/** UI edits become active only after a verified write. Never queue a stale
@@ -262,6 +284,7 @@ export default class IsomitePlugin extends Plugin {
 	clearCachedEncryptionKeys(): void {
 		this.resetSession();
 		this.settings.encryptionVerified = false;
+		this.result = undefined;
 		this.refreshStatus();
 	}
 
@@ -275,11 +298,6 @@ export default class IsomitePlugin extends Plugin {
 		const s = this.settings;
 		return !!(s.setupMode !== "pair" && s.endpoint && s.bucket && s.accessKeyId && s.secretAccessKey &&
 			(s.passphrase || s.importedRecoveryKey) && s.encryptionVerified);
-	}
-
-	getEncryptionStatus(): "missing" | "unverified" | "encrypted" {
-		if (this.settings.encryptionVerified) return "encrypted";
-		return this.settings.passphrase || this.settings.importedRecoveryKey ? "unverified" : "missing";
 	}
 
 	async openSyncHistory(): Promise<void> {
@@ -309,19 +327,23 @@ export default class IsomitePlugin extends Plugin {
 		if (this.pendingSaves) await this.saveTail;
 		if (this.unloaded) return;
 		if (!this.isSyncReady()) {
-			if (!automatic) new Notice("Complete R2 setup and verify vault encryption before syncing.");
+			if (!automatic) notify({ tone: "info", title: "Finish setup", detail: "Open Settings → Isomite to connect and verify encryption." });
 			return;
 		}
 		if (this.pendingSaves || this.isSyncBusy()) {
 			if (automatic) this.rescanQueued = true;
-			else new Notice("Isomite is already busy.");
+			else notify({ tone: "info", title: "Already working", detail: "Wait for the current task to finish." });
 			return;
 		}
+		if (!automatic) this.syncNotice?.hide();
 		this.controller = new AbortController();
 		this.setPhase("checking");
-		this.lastPercent = -1;
 		const signal = this.controller.signal;
-		const progress = (value: SyncProgress) => { if (!automatic) this.showProgress(value); };
+		const progress = (value: SyncProgress) => {
+			if (!automatic && !this.unloaded && this.phase && this.phase !== "reviewing") {
+				this.progressNotice.show(value, canCancel(this.phase));
+			}
+		};
 		const dirty = this.dirty;
 		this.dirty = new Set();
 		const start = this.changes;
@@ -383,22 +405,20 @@ export default class IsomitePlugin extends Plugin {
 				}).openAndWait(),
 				backup: async (rules) => {
 					const path = await saveVaultZipBackup(vault, this.app.vault.adapter, this.app.vault.getName(), rules, progress, signal);
-					new Notice(`Created local, unencrypted first-sync backup: ${path}`, 10000);
+					notify({ tone: "warning", title: "Unencrypted backup saved", detail: path });
 				},
 			}));
 			completed = result.kind === "unchanged" || result.kind === "synced";
 			this.showResult(result, automatic, skipped, [...recovered]);
 		} catch (error) {
 			if (error instanceof SyncCancelledError) {
-				this.status = "Sync cancelled";
-				if (!automatic && !this.unloaded) new Notice("Sync cancelled. No notes were changed by this attempt.");
+				this.report({ tone: "info", title: "Sync cancelled", detail: "No notes changed." }, automatic);
 			} else {
 				if (error instanceof StaleSyncPlanError) this.dirty.add(error.path);
 				const context: UserErrorContext = this.phase === "applying" ? "sync-after-commit" :
 					this.phase === "committing" || this.phase === "reconciling" ? "sync-commit" : "sync";
 				const message = userErrorMessage(context, error);
-				this.status = error instanceof NetworkError ? "Offline" : "Sync needs attention";
-				if (!this.unloaded) new Notice(message, 12000);
+				this.report({ tone: "error", title: error instanceof NetworkError ? "Offline" : "Sync needs attention", detail: message }, automatic);
 			}
 		} finally {
 			if (!completed) {
@@ -407,8 +427,7 @@ export default class IsomitePlugin extends Plugin {
 			}
 			this.controller = undefined;
 			this.phase = undefined;
-			this.progressNotice?.hide();
-			this.progressNotice = undefined;
+			this.progressNotice.hide();
 			this.refreshStatus();
 			if (this.rescanQueued && !this.unloaded) {
 				this.rescanQueued = false;
@@ -418,54 +437,59 @@ export default class IsomitePlugin extends Plugin {
 	}
 
 	private showResult(result: SyncResult, automatic: boolean, skipped: string[], recovered: string[]): void {
+		let feedback: Feedback;
 		switch (result.kind) {
-			case "interrupted": this.status = "Interrupted sync. Select Sync to resume."; break;
-			case "resumed": this.status = "Finished interrupted sync. Select Sync to check for newer changes."; break;
-			case "empty": this.status = "No files in scope. Add a file or change sync scope before the first upload."; break;
-			case "unchanged": this.status = "Up to date"; break;
-			case "pending": this.status = `${result.count} pending change${result.count === 1 ? "" : "s"}. Select Sync to review.`; break;
-			case "synced": this.status = `Applied ${result.count} change${result.count === 1 ? "" : "s"}`; break;
+			case "interrupted": feedback = { tone: "warning", title: "Sync interrupted", detail: "Select Sync to resume." }; break;
+			case "resumed": feedback = { tone: "success", title: "Interrupted sync finished", detail: "Sync again to check for newer changes." }; break;
+			case "empty": feedback = { tone: "info", title: "Nothing to upload", detail: "Add a file or check your exclusions." }; break;
+			case "unchanged": feedback = { tone: "success", title: "Up to date" }; break;
+			case "pending": feedback = { tone: "info", title: `${result.count} pending change${result.count === 1 ? "" : "s"}`, detail: "Select Sync to review." }; break;
+			case "synced": feedback = { tone: "success", title: `Applied ${result.count} change${result.count === 1 ? "" : "s"}` }; break;
 		}
 		if (skipped.length) {
-			const action = result.kind === "unchanged" ? "Other files match" : this.status.replace(/\.$/, "");
+			if (result.kind === "unchanged") feedback.title = "Other files match";
 			const paths = skipped.length === 1 ? skipped[0] : `${skipped.length} paths, including ${skipped[0]}`;
-			this.status = `${action}. Skipped ${paths}. Rename nonportable files locally or restore a copy from history.`;
+			feedback.tone = "warning";
+			feedback.detail = [feedback.detail, `Skipped ${paths}. Rename locally or restore a copy from history.`].filter(Boolean).join(" ");
 		}
 		if (recovered.length) {
-			const copies = recovered.length === 1 ? recovered[0] : `${recovered.length} recovery copies, including ${recovered[0]}`;
-			this.status = `${this.status.replace(/\.$/, "")}. Saved unexpected local changes in ${copies}. Review before syncing again.`;
+			const copies = recovered.length === 1 ? recovered[0] : `${recovered.length} copies, including ${recovered[0]}`;
+			feedback.tone = "warning";
+			feedback.detail = [feedback.detail, `Unexpected edits saved in ${copies}. Review before syncing again.`].filter(Boolean).join(" ");
 		}
-		if (!this.unloaded && (!automatic || (result.kind !== "unchanged" && result.kind !== "empty"))) new Notice(`Isomite: ${this.status}`, 6000);
+		this.report(feedback, automatic, result.kind === "unchanged" || result.kind === "empty");
+	}
+
+	private report(feedback: Feedback, automatic: boolean, quiet = false): void {
+		this.progressNotice.hide();
+		this.result = feedback;
+		const key = feedback.title + "\n" + (feedback.detail ?? "");
+		if (!this.unloaded && (!automatic || (!quiet && this.lastAlert !== key))) {
+			this.syncNotice?.hide();
+			this.syncNotice = notify(feedback);
+		}
+		this.lastAlert = quiet ? undefined : key;
 	}
 
 	private setPhase(phase: SyncPhase): void {
 		this.phase = phase;
+		if (phase === "reviewing") this.progressNotice.hide();
 		this.refreshStatus();
 	}
 
 	private refreshStatus(): void {
 		if (this.unloaded) return;
 		const cancel = this.phase && canCancel(this.phase);
-		const status = this.phase ? `Isomite: ${this.phase}` : `Isomite: ${this.getSyncStatus()}`;
-		this.statusBar?.setText(status);
+		const { title } = this.getSyncSummary();
+		this.statusBar?.setText(`Isomite · ${title}`);
+		this.statusBar?.setAttribute("aria-label", this.getSyncStatus());
+		this.settingsTab?.refreshSyncState();
 		if (!this.ribbon) return;
 		const disabled = this.phase ? !cancel : !this.isSyncReady();
 		this.ribbon.toggleClass("is-disabled", disabled);
 		this.ribbon.setAttribute("aria-disabled", String(disabled));
-		this.ribbon.setAttribute("aria-label", cancel ? "Cancel sync before commit" : this.phase ? status : `Sync · ${status}`);
+		this.ribbon.setAttribute("aria-label", cancel ? "Cancel sync before commit" : `${this.phase ? "Isomite" : "Sync Isomite"} · ${title}`);
 		setIcon(this.ribbon, !this.phase ? "refresh-cw" : cancel ? "square" : "loader-circle");
-	}
-
-	private showProgress(progress: SyncProgress): void {
-		if (this.unloaded || this.lastPercent === progress.percent) return;
-		this.lastPercent = progress.percent;
-		const message = `Isomite ${progress.percent}% · ${progress.stage}`;
-		if (this.progressNotice) this.progressNotice.setMessage(message);
-		else this.progressNotice = new Notice(message, 0);
-		const el = this.progressNotice.containerEl;
-		el.setAttribute("role", "progressbar");
-		el.setAttribute("aria-label", progress.stage);
-		el.setAttribute("aria-valuenow", String(progress.percent));
 	}
 
 	private markChanged(path: string, folder = false): void {
@@ -474,7 +498,7 @@ export default class IsomitePlugin extends Plugin {
 		this.changes++;
 		this.dirty.add(path);
 		if (!this.phase) {
-			this.status = "Local changes";
+			this.result = { tone: "info", title: "Local changes" };
 			this.refreshStatus();
 		}
 		if (!this.settings.syncOnSave) return;
@@ -527,15 +551,15 @@ export default class IsomitePlugin extends Plugin {
 		}
 		if (typeof s.encryptionVerified !== "boolean") s.encryptionVerified = false;
 		if (typeof s.ignorePatternsDirty !== "boolean") s.ignorePatternsDirty = false;
-		if (this.secrets.missingSecrets) new Notice("Isomite could not load saved secrets. Re-enter credentials in settings before syncing.", 10000);
+		if (this.secrets.missingSecrets) notify({ tone: "error", title: "Saved secrets unavailable", detail: "Re-enter your credentials in Isomite settings." });
 		s.scopeVersion = 1;
 		if (!saved.deviceId || saved.deviceName !== s.deviceName || this.secrets.needsMigration || saved.scopeVersion !== 1) {
 			try {
 				await this.saveSettings();
-				if (this.migrationPending()) new Notice("Back up your credentials outside the vault, then confirm the backup in Isomite settings. Until then, existing plaintext credentials stay in settings.", 12000);
+				if (this.migrationPending()) notify({ tone: "warning", title: "Back up your credentials", detail: "Old plaintext credentials stay in settings until you confirm your backup." });
 			} catch {
 				s.encryptionVerified = false;
-				new Notice("Could not save Isomite settings. Check Obsidian secret storage and vault write permissions before syncing.", 12000);
+				notify({ tone: "error", title: "Could not save settings", detail: "Check secret storage and vault write permissions." });
 			}
 		}
 	}

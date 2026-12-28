@@ -6,27 +6,47 @@ export const WIRE_CONFIG = `.obsidian`;
 export const SCOPE_GROUPS = [
 	{
 		name: "Obsidian settings",
-		description: "Include preferences, themes and snippets. Workspace and secret files stay local.",
+		description: "Preferences, themes and snippets. Exclusions still apply.",
 		patterns: [`${WIRE_CONFIG}/!(plugins)`, `${WIRE_CONFIG}/!(plugins)/**`],
 	},
 	{
 		name: "Plugin settings and data",
-		description: "Other plugins may store credentials in these files. Only include trusted data.",
+		description: "May contain other plugins' passwords or tokens.",
 		patterns: [`${WIRE_CONFIG}/plugins/*`, `${WIRE_CONFIG}/plugins/*/!(manifest.json|styles.css|*.js|*.cjs|*.mjs|*.wasm)`,
 			`${WIRE_CONFIG}/plugins/*/*/**/!(*.js|*.cjs|*.mjs|*.wasm)`],
 	},
 	{
 		name: "Plugin code",
-		description: "Include other plugins' executable files, manifests and styles. Only use with trusted devices.",
+		description: "Includes executable files. Only enable on trusted devices.",
 		patterns: [`${WIRE_CONFIG}/plugins/**/*.{js,cjs,mjs,wasm}`, `${WIRE_CONFIG}/plugins/*/{manifest.json,styles.css}`],
 	},
 	{
 		name: "Hidden files and folders",
-		description: "Include dotfiles outside Obsidian settings. Check for private keys and credentials first.",
+		description: "Dotfiles outside Obsidian settings. Check for secrets first.",
 		patterns: [".!(obsidian)", ".!(obsidian)/**", "*/**/.*", "*/**/.*/**"],
 	},
 ];
-export const DEFAULT_SCOPE_PATTERNS = SCOPE_GROUPS.flatMap((group) => group.patterns).sort();
+
+// Store presets as ordinary shared globs. Never replace a published rule set on upgrade.
+const cacheFolders = ["node_modules", "__pycache__", ".cache"];
+const cachePattern = `**/{${cacheFolders.join(",")}}/**`;
+export const EXCLUSION_PRESETS = [
+	{ name: "Obsidian appearance", description: "Keep theme and font choices local.", pattern: `${WIRE_CONFIG}/appearance.json` },
+	{ name: "System files", description: "Finder and Windows metadata, such as .DS_Store and Thumbs.db.", pattern: "**/{.DS_Store,Thumbs.db,desktop.ini,._*}" },
+	{ name: "Temporary files", description: "Editor swap files, temporary copies and unfinished downloads.", pattern: "**/{*.tmp,*.swp,*.swo,*~,~$*,*.crdownload,*.part}" },
+	{ name: "Local credentials", description: "Environment files, registry tokens and common SSH keys.", pattern: "**/{.env,.env.*,.npmrc,.netrc,id_rsa,id_ed25519,id_ecdsa,id_dsa}" },
+	{ name: "Caches and dependencies", description: cacheFolders.join(", "), pattern: cachePattern },
+];
+const names = new Map<string, string>();
+for (const { patterns, name } of SCOPE_GROUPS) {
+	for (const pattern of patterns) names.set(pattern, name);
+}
+for (const { pattern, name } of EXCLUSION_PRESETS) names.set(pattern, name);
+export const DEFAULT_SCOPE_PATTERNS = [...names.keys()].sort();
+
+export function exclusionName(pattern: string): string | undefined {
+	return names.get(pattern);
+}
 
 function normalizePath(path: string): string {
 	return path.replace(/\\/g, "/").normalize("NFC").replace(/^\/+/, "");
@@ -38,33 +58,43 @@ export function createIgnoreMatcher(patterns: string[], configDir: string, plugi
 	// Match installations by path segment, including in other devices' config
 	// directories and old vault copies. Installation names are not globs.
 	const installed = pluginDir && normalizePath(pluginDir).replace(/\/+$/, "").toLowerCase();
-	if (installed) fixed.push(installed.startsWith(`${config}/plugins/`) ? installed.slice(config.length + 1) : installed);
-	const skipsFolder = (folder: string): boolean => {
-		const path = normalizePath(folder).toLowerCase();
-		return fixed.some((root) => path === root || path.startsWith(`${root}/`) || path.includes(`/${root}/`) || path.endsWith(`/${root}`));
+	if (installed) fixed.push(installed.startsWith(config + "/plugins/") ? installed.slice(config.length + 1) : installed);
+	const protectedRoot = (path: string) => fixed.find((root) =>
+		path === root || path.startsWith(root + "/") || path.includes("/" + root + "/") || path.endsWith("/" + root));
+	const skipCaches = patterns.includes(cachePattern);
+	const globs = patterns.map((pattern) => {
+		const name = exclusionName(pattern);
+		const glob = (name ? pattern.toLowerCase() : pattern).replace(/\\/g, "/").normalize("NFC");
+		const matcher = new Minimatch(glob, { dot: true, nocomment: true, platform: "linux" });
+		return { pattern, name, matcher };
+	});
+	// Use exactly the same path handling for the settings preview and the scanner.
+	const exclusion = (raw: string): string | undefined => {
+		const path = normalizePath(raw);
+		const lower = path.toLowerCase();
+		const root = protectedRoot(lower);
+		if (root) return "Always local: " + root;
+		// Fold built-in categories, never user globs. Map the device's config folder.
+		const scoped = lower.startsWith(config + "/") ? WIRE_CONFIG + lower.slice(config.length) : lower;
+		if (/(?:^|\/)\.[^/]+\/(?:workspace[^/]*\.json|secrets?(?:\.json|\/.*)?)$/.test(scoped)) return "Workspace or secret file";
+		// Enabling dotfiles alone must not opt into another device's plugin code or data.
+		const other = /(?:^|\/)(?:\.obsidian[^/]*\/|\.[^/]+\/(?=plugins\/))(.+)$/.exec(scoped);
+		const alternate = other && WIRE_CONFIG + "/" + other[1];
+		for (const { pattern, name, matcher } of globs) {
+			if (name ? matcher.match(scoped) || (alternate && alternate !== scoped && matcher.match(alternate)) : matcher.match(path)) {
+				return name ?? pattern;
+			}
+		}
 	};
-	const globs = patterns.map((pattern) => ({
-		matcher: new Minimatch(pattern.replace(/\\/g, "/").normalize("NFC"), { dot: true, nocomment: true, platform: "linux" }),
-		scope: DEFAULT_SCOPE_PATTERNS.includes(pattern),
-	}));
 	return {
-		// Never prune a custom glob based on a made-up descendant filename.
-		skipsFolder,
-		matches(raw: string): boolean {
-			const path = normalizePath(raw);
-			if (skipsFolder(path)) return true;
-			// A case-insensitive filesystem can load MAIN.JS or Plugins/ as plugin code.
-			// Fold built-in categories, but keep user globs case-sensitive.
-			const lower = path.toLowerCase();
-			const scoped = lower.startsWith(`${config}/`) ? WIRE_CONFIG + lower.slice(config.length) : lower;
-			if (/(?:^|\/)\.[^/]+\/(?:workspace[^/]*\.json|secrets?(?:\.json|\/.*)?)$/.test(scoped)) return true;
-			// Opting into dotfiles alone must not opt into another device's
-			// plugin code or data. Keep the original hidden-file rules as well.
-			const other = /(?:^|\/)(?:\.obsidian[^/]*\/|\.[^/]+\/(?=plugins\/))(.+)$/.exec(scoped);
-			const alternate = other && WIRE_CONFIG + "/" + other[1];
-			return globs.some(({ matcher, scope }) => scope
-				? matcher.match(scoped) || alternate && alternate !== scoped && matcher.match(alternate)
-				: matcher.match(path));
+		exclusion,
+		matches: (path: string) => exclusion(path) !== undefined,
+		skipsFolder(folder: string, collectExcluded = false): boolean {
+			const path = normalizePath(folder).toLowerCase();
+			// Only prune known subtrees. Scope review still needs excluded names.
+			if (protectedRoot(path)) return true;
+			if (!skipCaches || collectExcluded || path === config) return false;
+			return cacheFolders.includes(path.slice(path.lastIndexOf("/") + 1));
 		},
 	};
 }
